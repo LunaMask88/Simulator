@@ -1,0 +1,233 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { validateModel } from './src/sim/engine.ts';
+import { normalizeGeneratedModel } from './src/sim/modelLayout.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const SYSTEM_INSTRUCTION = `你是一位资深离散事件系统仿真专家（精通 Arena、FlexSim 与工业工程建模）。
+请根据用户的自然语言业务需求，生成一个完整、可直接运行且参数合理的离散事件仿真模型 JSON。
+
+必须严格输出单个 JSON 对象（不要 markdown 代码块、不要多余说明），字段结构如下：
+{
+  "name": "简短模型名称（中文，<=24字）",
+  "description": "一句话说明建模逻辑与瓶颈观察点",
+  "settings": { "horizon": 480, "seed": 2026, "timeUnit": "min" },
+  "resources": [
+    { "id": "res-1", "name": "资源中文名", "capacity": 2, "costPerHour": 80, "color": "#2563EB" }
+  ],
+  "variables": [
+    { "id": "gv-1", "name": "unitRevenue", "label": "单件营收", "initialValue": 35, "unit": "¥", "kind": "parameter" },
+    { "id": "gv-2", "name": "totalRevenue", "label": "累计营收", "initialValue": 0, "unit": "¥", "kind": "accumulator" }
+  ],
+  "nodes": [
+    // 支持的 node.type 包括:
+    // 1. "input": config: { entityType, entityColor, arrivalDist, batchSize, maxArrivals: null, firstCreation: 0, initialAttributes: [{ id, key, valueType: "number"|"string"|"distribution", value, dist }] }
+    // 2. "process": config: { action: "seize-delay-release"|"delay", resources: [{ resourceId, quantity: 1 }], queueDiscipline: "fifo"|"lifo"|"priority-high"|"priority-low", priorityAttribute: "priority", delaySource: "distribution"|"attribute", delayDist, delayAttribute: "" }
+    // 3. "assign": config: { assignments: [{ id, target: "attribute"|"entityType"|"entityColor", key, operator: "set"|"add"|"sub"|"mul"|"sample", valueType: "number"|"string", value, dist }] }
+    // 4. "decide": config: { mode: "probability"|"attribute", probability: 75, attributeKey: "priority", comparator: ">=", compareValue: 5 } (注意：decide 的出线必须使用 sourcePort: "true" 和 "false")
+    // 5. "batch": config: { batchSize: 4, batchType: "temporary"|"permanent", rule: "any"|"by-attribute", matchAttribute: "", attributeRule: "first"|"last"|"sum", representativeType: "打包批次", representativeColor: "#0D9488" }
+    // 6. "disbatch": config: { mode: "split-batch"|"duplicate", duplicateCount: 1, inheritBatchAttributes: false }
+    // 7. "hold": config: { mode: "wait-for-pickup"|"resource-available"|"queue-threshold"|"wip-below"|"clock-interval", queueDiscipline: "fifo"|"priority-high", priorityAttribute: "priority", resourceId, threshold: 1, interval: 10, releaseLimit: 0 }
+    // 8. "pickup": config: { targetHoldNodeId, maxQuantity: 10, pickupMode: "batch-into-carrier"|"release-together", loadCountAttribute: "loadCount", dwellTime: 1 }
+    // 9. "variable": config: { rules: [{ id, variableName, operator: "add"|"sub"|"set"|"mul"|"formula", value: 1, expression: "totalRevenue + unitRevenue" }] }
+    // 10. "custom": config: { functionName, description, delayExpression: "0", statements: [{ id, targetType: "attribute"|"variable", targetKey, expression }] }
+    // 11. "output": config: { recordStats: true }
+  ],
+  "edges": [
+    { "id": "e1", "sourceId": "n-in", "sourcePort": "out", "targetId": "n-p1" }
+  ]
+}
+
+分布对象 (arrivalDist / delayDist) 格式：
+- { "type": "constant", "value": 5 }
+- { "type": "exponential", "mean": 2.5 }
+- { "type": "uniform", "min": 1.5, "max": 4.0 }
+- { "type": "normal", "mean": 4.0, "stdDev": 0.8 }
+- { "type": "triangular", "min": 2.0, "mode": 3.5, "max": 6.0 }
+
+建模约束（必须遵守）：
+1. 至少 1 个 input 和 1 个 output，所有节点通过 edges 完整联通，不要留下孤立节点（wait-for-pickup 模式的 hold 除外，它由 pickup 的 targetHoldNodeId 引用）。
+2. 所有 process 引用的 resourceId 必须存在于 resources 数组中。
+3. 如果涉及营收、成本、罚金或计数统计，请定义对应 variables 并在合适位置加入 variable 或 custom 节点进行实时累加。
+4. 节点总数控制在 5~11 个之间，确保到达率与服务率匹配合理（有适度排队现象，方便用户后续用优化器调优）。
+5. 合法变量名仅使用英文字母与下划线（如 unitRevenue, totalRevenue, orderCost），公式仅使用 + - * / ( ) 与 min/max/abs/round/clamp/if。`;
+
+function extractJsonObject(rawText: string): unknown {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+async function createApp() {
+  const app = express();
+  app.use(express.json({ limit: '256kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.post('/api/generate-model', async (req, res) => {
+    const rawPrompt = req.body?.prompt;
+    if (typeof rawPrompt !== 'string') {
+      res.status(400).json({ error: '请提供有效的自然语言建模需求描述。' });
+      return;
+    }
+
+    const prompt = rawPrompt.trim();
+    if (prompt.length < 4) {
+      res.status(400).json({ error: '需求描述过短，请至少输入 4 个字符说明您的系统流程。' });
+      return;
+    }
+    if (prompt.length > 2000) {
+      res.status(400).json({ error: '需求描述超过 2000 字上限，请精简后重试。' });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: '当前环境未配置 GEMINI_API_KEY，请在 Settings > Secrets 中配置后再试。',
+      });
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const isTransientBusy = (err: unknown): boolean => {
+        const m = err instanceof Error ? err.message : String(err);
+        return (
+          m.includes('503') ||
+          m.includes('UNAVAILABLE') ||
+          m.includes('high demand') ||
+          m.includes('temporarily')
+        );
+      };
+
+      const callModel = (modelName: string) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: `用户业务建模需求：\n${prompt}\n\n请生成对应的 FlowSim 离散事件仿真模型 JSON。`,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            ...(modelName.startsWith('gemini-2.5')
+              ? {}
+              : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+          },
+        });
+
+      const candidateModels = [
+        'gemini-4-hydrogen',
+        'gemini-2.5-flash',
+        'gemini-2.5-flash',
+      ];
+      let response;
+      let lastErr: unknown;
+      for (let i = 0; i < candidateModels.length; i++) {
+        try {
+          response = await callModel(candidateModels[i]);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!isTransientBusy(err) || i === candidateModels.length - 1) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 700 * (i + 1)));
+        }
+      }
+      if (!response) throw lastErr;
+
+      const text = response.text;
+      if (!text || !text.trim()) {
+        res.status(502).json({ error: '模型生成返回为空，请换一种描述后重试。' });
+        return;
+      }
+
+      const parsed = extractJsonObject(text);
+      const model = normalizeGeneratedModel(parsed);
+      const issues = validateModel(model);
+
+      if (model.nodes.length < 2) {
+        res.status(502).json({ error: '生成的模型节点数不足，请补充更清晰的业务流程步骤。' });
+        return;
+      }
+
+      res.json({
+        model,
+        issues,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+        res.status(403).json({
+          error: 'API 密钥无效或无权限，请在 Settings > Secrets 中检查您的密钥配置。',
+        });
+        return;
+      }
+      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          error: '当前调用配额已达上限，请稍后再试或在 Settings > Secrets 中更换配额更高的密钥。',
+        });
+        return;
+      }
+      if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand')) {
+        res.status(503).json({
+          error: 'AI 建模服务当前请求量较高，请稍候数秒后重新点击「生成画布模板」。',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: '生成仿真模型失败，请调整描述或稍后重试。',
+      });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  return app;
+}
+
+const PORT = Number(process.env.PORT) || 3000;
+createApp()
+  .then((app) => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`FlowSim server running on http://0.0.0.0:${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to start FlowSim server:', err);
+    process.exit(1);
+  });

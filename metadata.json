@@ -1,0 +1,6 @@
+{
+  "name": "FlowSim 离散事件系统仿真器",
+  "description": "网页版离散事件实体系统仿真建模工具，支持 Input、Process (Seize/Delay/Release)、Assign、Decide、Output 模块、资源池管理与实时统计分析。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

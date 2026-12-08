@@ -16,7 +16,18 @@ export type DistributionType =
   | 'exponential'
   | 'uniform'
   | 'normal'
-  | 'triangular';
+  | 'triangular'
+  | 'formula'
+  | 'empirical';
+
+export type EmpiricalMode = 'sequence-loop' | 'random-sample';
+
+export interface EmpiricalDataConfig {
+  mode: EmpiricalMode;
+  values: number[];
+  dataName?: string;
+  sourceUnit?: string;
+}
 
 export interface DistributionConfig {
   type: DistributionType;
@@ -26,6 +37,8 @@ export interface DistributionConfig {
   min?: number; // uniform, triangular
   mode?: number; // triangular
   max?: number; // uniform, triangular
+  formula?: string; // custom formula expression
+  empirical?: EmpiricalDataConfig; // real imported data trace / empirical sample
 }
 
 export type AttributeValue = number | string;
@@ -33,9 +46,10 @@ export type AttributeValue = number | string;
 export interface AttributeInit {
   id: string;
   key: string;
-  valueType: 'number' | 'string' | 'distribution';
+  valueType: 'number' | 'string' | 'distribution' | 'formula';
   value?: AttributeValue;
   dist?: DistributionConfig;
+  expression?: string;
 }
 
 export type ProcessAction =
@@ -59,10 +73,11 @@ export interface AssignmentRule {
   id: string;
   target: 'attribute' | 'entityType' | 'entityColor';
   key: string;
-  operator: 'set' | 'add' | 'sub' | 'mul' | 'sample';
+  operator: 'set' | 'add' | 'sub' | 'mul' | 'sample' | 'formula';
   valueType: 'number' | 'string';
   value: AttributeValue;
   dist?: DistributionConfig;
+  expression?: string;
 }
 
 export type DecideComparator = '==' | '!=' | '>' | '>=' | '<' | '<=';
@@ -92,18 +107,21 @@ export interface AssignConfig {
 }
 
 export interface DecideConfig {
-  mode: 'probability' | 'attribute';
+  mode: 'probability' | 'attribute' | 'formula' | 'empirical';
   probability: number; // 0 to 100
   attributeKey: string;
   comparator: DecideComparator;
   compareValue: AttributeValue;
+  formulaExpression?: string;
+  empiricalData?: EmpiricalDataConfig;
 }
 
 export interface BatchConfig {
   batchSize: number;
   batchType: 'temporary' | 'permanent';
-  rule: 'any' | 'by-attribute';
+  rule: 'any' | 'by-attribute' | 'formula';
   matchAttribute: string;
+  matchFormula?: string;
   attributeRule: 'first' | 'last' | 'sum';
   representativeType: string;
   representativeColor: string;
@@ -112,6 +130,7 @@ export interface BatchConfig {
 export interface DisbatchConfig {
   mode: 'split-batch' | 'duplicate';
   duplicateCount: number;
+  duplicateFormula?: string;
   inheritBatchAttributes: boolean;
 }
 
@@ -120,7 +139,8 @@ export type HoldMode =
   | 'resource-available'
   | 'queue-threshold'
   | 'wip-below'
-  | 'clock-interval';
+  | 'clock-interval'
+  | 'formula';
 
 export interface HoldConfig {
   mode: HoldMode;
@@ -130,6 +150,7 @@ export interface HoldConfig {
   threshold: number; // min free units / queue threshold / wip cap
   interval: number; // for clock-interval
   releaseLimit: number; // max entities released per trigger (0 = all)
+  releaseFormula?: string;
 }
 
 export interface PickupConfig {
@@ -138,6 +159,7 @@ export interface PickupConfig {
   pickupMode: 'batch-into-carrier' | 'release-together';
   loadCountAttribute: string;
   dwellTime: number; // loading delay per visit
+  dwellFormula?: string;
 }
 
 export interface VariableRule {

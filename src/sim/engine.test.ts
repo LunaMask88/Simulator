@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DiscreteEventEngine, validateModel } from './engine';
-import { SeededRandom, sampleDistribution } from './prng';
-import { INDUSTRY_SHOWCASES } from './presets';
-import type { SimModel } from './types';
+import { DiscreteEventEngine, validateModel } from './engine.ts';
+import { SeededRandom, sampleDistribution } from './prng.ts';
+import { INDUSTRY_SHOWCASES } from './presets.ts';
+import type { SimModel } from './types.ts';
 
 test('SeededRandom and distribution samplers are deterministic and within bounds', () => {
   const rng1 = new SeededRandom(12345);

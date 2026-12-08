@@ -533,16 +533,32 @@ export function FlowCanvas({
         return `${n} 项规则 (${preview}${n > 1 ? '…' : ''})`;
       }
       case 'decide':
-        return node.config.mode === 'probability'
-          ? `概率 True=${node.config.probability}%`
-          : `${node.config.attributeKey} ${node.config.comparator} ${node.config.compareValue}`;
+        if (node.config.mode === 'probability') {
+          return `概率 True=${node.config.probability}%`;
+        }
+        if (node.config.mode === 'formula') {
+          return `Fn: ${node.config.formulaExpression || '?'}`;
+        }
+        if (node.config.mode === 'empirical') {
+          const cnt = node.config.empiricalData?.values?.length ?? 0;
+          return `实测分流 (${cnt}点)`;
+        }
+        return `${node.config.attributeKey} ${node.config.comparator} ${node.config.compareValue}`;
       case 'batch':
         return `${node.config.batchSize}件成批 · ${
           node.config.batchType === 'temporary' ? '临时可拆' : '永久合并'
-        }${node.config.rule === 'by-attribute' ? ` · 按${node.config.matchAttribute}` : ''}`;
+        }${
+          node.config.rule === 'by-attribute'
+            ? ` · 按${node.config.matchAttribute}`
+            : node.config.rule === 'formula'
+            ? ' · 按公式分组'
+            : ''
+        }`;
       case 'disbatch':
         return node.config.mode === 'split-batch'
           ? '拆包还原所有子实体'
+          : node.config.duplicateFormula?.trim()
+          ? `复制分离 Fn(${node.config.duplicateFormula})`
           : `复制分离 +${node.config.duplicateCount} 份`;
       case 'hold': {
         const modeText = {
@@ -551,6 +567,7 @@ export function FlowCanvas({
           'queue-threshold': `满${node.config.threshold}放行`,
           'wip-below': `WIP<${node.config.threshold}`,
           'clock-interval': `每${node.config.interval}${timeUnit}放行`,
+          formula: `Fn: ${node.config.releaseFormula || '条件'}`,
         }[node.config.mode];
         return `${modeText} · ${node.config.queueDiscipline.toUpperCase()}`;
       }

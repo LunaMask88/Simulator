@@ -1,4 +1,4 @@
-import type { IndustryShowcase, SimModel } from './types';
+import type { IndustryShowcase, SimModel } from './types.ts';
 
 function createSmartFactoryBaseline(): SimModel {
   return {

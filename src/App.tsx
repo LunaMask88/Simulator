@@ -4,10 +4,9 @@ import {
   Pause,
   Play,
   RotateCcw,
-  Sparkles,
   StepForward,
 } from 'lucide-react';
-import { AIModelBuilderModal } from './components/AIModelBuilderModal';
+import { AIModelBuilderView } from './components/AIModelBuilderView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BottomTelemetryDrawer } from './components/BottomTelemetryDrawer';
 import { FlowCanvas } from './components/FlowCanvas';
@@ -36,7 +35,13 @@ import type {
   SimSnapshot,
 } from './sim/types';
 
-type ActiveView = 'canvas' | 'resources' | 'optimizer' | 'analytics' | 'presets';
+type ActiveView =
+  | 'canvas'
+  | 'resources'
+  | 'optimizer'
+  | 'analytics'
+  | 'presets'
+  | 'ai-builder';
 
 const STORAGE_KEY = 'flowsim_des_model_v2';
 const CUSTOM_TEMPLATES_KEY = 'flowsim_custom_templates_v1';
@@ -303,7 +308,6 @@ export default function App() {
   const [customTemplates, setCustomTemplates] = useState<CustomModuleTemplate[]>(
     () => loadCustomTemplates()
   );
-  const [aiModalOpen, setAiModalOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -679,6 +683,7 @@ export default function App() {
               ['optimizer', '仿真优化'],
               ['analytics', '统计分析'],
               ['presets', '主题案例'],
+              ['ai-builder', 'AI 生成模型'],
             ] as [ActiveView, string][]
           ).map(([viewKey, label]) => {
             const active = activeView === viewKey;
@@ -761,16 +766,6 @@ export default function App() {
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>重置</span>
-            </button>
-            <div className="w-px h-4 bg-slate-200 mx-0.5 shrink-0" />
-            <button
-              type="button"
-              onClick={() => setAiModalOpen(true)}
-              title="输入自然语言需求，一键生成可运行的仿真画布模板"
-              className="h-7 px-2.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>AI 生成模型</span>
             </button>
           </div>
         </div>
@@ -919,12 +914,14 @@ export default function App() {
         {activeView === 'presets' && (
           <PresetsView currentModel={model} onLoadModel={handleLoadModel} />
         )}
+
+        {activeView === 'ai-builder' && (
+          <AIModelBuilderView
+            currentModelName={model.name}
+            onLoadModel={handleLoadModel}
+          />
+        )}
       </main>
-      <AIModelBuilderModal
-        isOpen={aiModalOpen}
-        onClose={() => setAiModalOpen(false)}
-        onLoadModel={handleLoadModel}
-      />
     </div>
   );
 }

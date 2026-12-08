@@ -1,5 +1,5 @@
-import { evaluateSafeFormula, validateSafeFormula } from './expr';
-import { SeededRandom, sampleDistribution } from './prng';
+import { evaluateSafeFormula, validateSafeFormula } from './expr.ts';
+import { SeededRandom, drawEmpiricalValue, sampleDistribution } from './prng.ts';
 import type {
   ActiveTransit,
   AssignNode,
@@ -28,7 +28,7 @@ import type {
   TimeSeriesPoint,
   TraceEntry,
   VariableNode,
-} from './types';
+} from './types.ts';
 
 interface QueuedEntry {
   entityId: number;
@@ -124,11 +124,35 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
         message: `暂存模块「${node.name}」处于资源监控模式，但未选择有效资源。`,
       });
     }
-    const knownFormulaVars = [
+    const modelAttrVars: string[] = [];
+    for (const mn of model.nodes) {
+      if (mn.type === 'input') {
+        for (const ia of mn.config.initialAttributes) {
+          if (ia.key.trim()) {
+            modelAttrVars.push(`attr.${ia.key.trim()}`, `attr_${ia.key.trim()}`);
+          }
+        }
+      } else if (mn.type === 'assign') {
+        for (const r of mn.config.assignments) {
+          if (r.target === 'attribute' && r.key.trim()) {
+            modelAttrVars.push(`attr.${r.key.trim()}`, `attr_${r.key.trim()}`);
+          }
+        }
+      } else if (mn.type === 'custom') {
+        for (const st of mn.config.statements) {
+          if (st.targetType === 'attribute' && st.targetKey.trim()) {
+            modelAttrVars.push(`attr.${st.targetKey.trim()}`, `attr_${st.targetKey.trim()}`);
+          }
+        }
+      }
+    }
+
+    const baseFormulaVars = [
       'clock',
       'wip',
       'created',
       'disposed',
+      'arrivals',
       'entityId',
       'entityWait',
       'waitTime',
@@ -136,8 +160,152 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
       'entityAge',
       'cycleTime',
       'batchSize',
+      'queueLen',
       ...(model.variables ?? []).map((v) => v.name),
+      ...modelAttrVars,
     ];
+
+    const checkDist = (
+      dist: { type: string; formula?: string; empirical?: { values: number[] } } | undefined,
+      contextLabel: string
+    ) => {
+      if (!dist) return;
+      if (dist.type === 'formula') {
+        const err = validateSafeFormula(dist.formula || '', baseFormulaVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `${contextLabel}公式错误: ${err}`,
+          });
+        }
+      } else if (dist.type === 'empirical' && (!dist.empirical || dist.empirical.values.length === 0)) {
+        issues.push({
+          severity: 'warning',
+          nodeId: node.id,
+          message: `${contextLabel}尚未导入有效的实测数值数据。`,
+        });
+      }
+    };
+
+    if (node.type === 'input') {
+      checkDist(node.config.arrivalDist, `输入模块「${node.name}」到达间隔`);
+      for (const ia of node.config.initialAttributes) {
+        if (ia.valueType === 'distribution') {
+          checkDist(ia.dist, `输入模块「${node.name}」属性(${ia.key})`);
+        } else if (ia.valueType === 'formula') {
+          const err = validateSafeFormula(ia.expression || '', baseFormulaVars, {
+            allowUnknownAttr: true,
+          });
+          if (err) {
+            issues.push({
+              severity: 'error',
+              nodeId: node.id,
+              message: `输入模块「${node.name}」属性(${ia.key})公式错误: ${err}`,
+            });
+          }
+        }
+      }
+    }
+    if (node.type === 'process' && node.config.delaySource === 'distribution') {
+      checkDist(node.config.delayDist, `处理模块「${node.name}」耗时`);
+    }
+    if (node.type === 'assign') {
+      for (const ar of node.config.assignments) {
+        if (ar.operator === 'sample') {
+          checkDist(ar.dist, `赋值模块「${node.name}」(${ar.key})`);
+        } else if (ar.operator === 'formula') {
+          const err = validateSafeFormula(ar.expression || '', baseFormulaVars, {
+            allowUnknownAttr: true,
+          });
+          if (err) {
+            issues.push({
+              severity: 'error',
+              nodeId: node.id,
+              message: `赋值模块「${node.name}」(${ar.key})公式错误: ${err}`,
+            });
+          }
+        }
+      }
+    }
+    if (node.type === 'decide') {
+      if (node.config.mode === 'formula') {
+        const err = validateSafeFormula(node.config.formulaExpression || '', baseFormulaVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `分流模块「${node.name}」判断公式错误: ${err}`,
+          });
+        }
+      } else if (
+        node.config.mode === 'empirical' &&
+        (!node.config.empiricalData || node.config.empiricalData.values.length === 0)
+      ) {
+        issues.push({
+          severity: 'warning',
+          nodeId: node.id,
+          message: `分流模块「${node.name}」尚未导入实测分流数据。`,
+        });
+      }
+    }
+    if (node.type === 'batch' && node.config.rule === 'formula') {
+      const err = validateSafeFormula(node.config.matchFormula || '', baseFormulaVars, {
+        allowUnknownAttr: true,
+      });
+      if (err) {
+        issues.push({
+          severity: 'error',
+          nodeId: node.id,
+          message: `打包模块「${node.name}」分组公式错误: ${err}`,
+        });
+      }
+    }
+    if (
+      node.type === 'disbatch' &&
+      node.config.mode === 'duplicate' &&
+      node.config.duplicateFormula?.trim()
+    ) {
+      const err = validateSafeFormula(node.config.duplicateFormula, baseFormulaVars, {
+        allowUnknownAttr: true,
+      });
+      if (err) {
+        issues.push({
+          severity: 'error',
+          nodeId: node.id,
+          message: `拆包模块「${node.name}」复制份数公式错误: ${err}`,
+        });
+      }
+    }
+    if (node.type === 'hold' && node.config.mode === 'formula') {
+      const err = validateSafeFormula(node.config.releaseFormula || '', baseFormulaVars, {
+        allowUnknownAttr: true,
+      });
+      if (err) {
+        issues.push({
+          severity: 'error',
+          nodeId: node.id,
+          message: `暂存模块「${node.name}」放行公式错误: ${err}`,
+        });
+      }
+    }
+    if (node.type === 'pickup' && node.config.dwellFormula?.trim()) {
+      const err = validateSafeFormula(node.config.dwellFormula, baseFormulaVars, {
+        allowUnknownAttr: true,
+      });
+      if (err) {
+        issues.push({
+          severity: 'error',
+          nodeId: node.id,
+          message: `拾取模块「${node.name}」停靠耗时公式错误: ${err}`,
+        });
+      }
+    }
+
     if (node.type === 'variable') {
       for (const rule of node.config.rules) {
         if (!rule.variableName.trim()) {
@@ -147,7 +315,7 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
             message: `变量模块「${node.name}」存在未指定变量名的更新规则。`,
           });
         } else if (rule.operator === 'formula' && rule.expression) {
-          const err = validateSafeFormula(rule.expression, knownFormulaVars, {
+          const err = validateSafeFormula(rule.expression, baseFormulaVars, {
             allowUnknownAttr: true,
           });
           if (err) {
@@ -161,8 +329,28 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
       }
     }
     if (node.type === 'custom') {
+      const localVars = [...baseFormulaVars];
+      for (const stmt of node.config.statements) {
+        const key = stmt.targetKey.trim();
+        if (!key) continue;
+        const err = validateSafeFormula(stmt.expression, localVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `自定义函数「${node.name}」(${key}) 公式错误: ${err}`,
+          });
+        }
+        if (stmt.targetType === 'variable') {
+          localVars.push(key);
+        } else {
+          localVars.push(`attr.${key}`, `attr_${key}`);
+        }
+      }
       if (node.config.delayExpression.trim()) {
-        const err = validateSafeFormula(node.config.delayExpression, knownFormulaVars, {
+        const err = validateSafeFormula(node.config.delayExpression, localVars, {
           allowUnknownAttr: true,
         });
         if (err) {
@@ -170,19 +358,6 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
             severity: 'error',
             nodeId: node.id,
             message: `自定义函数「${node.name}」延时公式错误: ${err}`,
-          });
-        }
-      }
-      for (const stmt of node.config.statements) {
-        if (!stmt.targetKey.trim()) continue;
-        const err = validateSafeFormula(stmt.expression, knownFormulaVars, {
-          allowUnknownAttr: true,
-        });
-        if (err) {
-          issues.push({
-            severity: 'error',
-            nodeId: node.id,
-            message: `自定义函数「${node.name}」(${stmt.targetKey}) 公式错误: ${err}`,
           });
         }
       }
@@ -219,6 +394,7 @@ export class DiscreteEventEngine {
   private resourceStats: Map<string, ResourceRuntimeStats> = new Map();
   private entityTypeStats: Map<string, EntityTypeStats> = new Map();
   private globalVars: Map<string, number> = new Map();
+  private empiricalCursors: Map<string, { index: number }> = new Map();
 
   private createdCount = 0;
   private disposedCount = 0;
@@ -326,6 +502,15 @@ export class DiscreteEventEngine {
     }
 
     this.recordTimeSeriesSample(true);
+  }
+
+  private getEmpiricalCursor(key: string): { index: number } {
+    let ref = this.empiricalCursors.get(key);
+    if (!ref) {
+      ref = { index: 0 };
+      this.empiricalCursors.set(key, ref);
+    }
+    return ref;
   }
 
   public getClock(): number {
@@ -617,19 +802,41 @@ export class DiscreteEventEngine {
     const stat = this.nodeStats.get(node.id)!;
     const nodeRng = this.arrivalRngs.get(node.id) ?? this.rng;
 
+    const nextCount = countSoFar + 1;
     for (let i = 0; i < batchSize; i++) {
       const attrs: Record<string, AttributeValue> = {};
       for (const init of cfg.initialAttributes) {
-        if (!init.key.trim()) continue;
+        const key = init.key.trim();
+        if (!key) continue;
         if (init.valueType === 'distribution' && init.dist) {
-          attrs[init.key.trim()] = Number(
-            sampleDistribution(init.dist, nodeRng).toFixed(3)
+          attrs[key] = Number(
+            sampleDistribution(init.dist, nodeRng, {
+              formulaVars: this.buildFormulaContext(undefined, {
+                arrivals: nextCount,
+                ...this.numericAttrsToFormulaMap(attrs),
+              }),
+              empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:init:${init.id}`),
+            }).toFixed(3)
           );
+        } else if (init.valueType === 'formula' && init.expression?.trim()) {
+          try {
+            const val = evaluateSafeFormula(
+              init.expression,
+              this.buildFormulaContext(undefined, {
+                arrivals: nextCount,
+                ...this.numericAttrsToFormulaMap(attrs),
+              }),
+              { allowUnknownAttr: true, rng: nodeRng }
+            );
+            attrs[key] = Number(val.toFixed(4));
+          } catch {
+            attrs[key] = 0;
+          }
         } else if (init.valueType === 'number') {
           const parsed = Number(init.value);
-          attrs[init.key.trim()] = Number.isFinite(parsed) ? parsed : 0;
+          attrs[key] = Number.isFinite(parsed) ? parsed : 0;
         } else {
-          attrs[init.key.trim()] = String(init.value ?? '');
+          attrs[key] = String(init.value ?? '');
         }
       }
 
@@ -667,13 +874,15 @@ export class DiscreteEventEngine {
       this.routeEntityFrom(node, entity, 'out');
     }
 
-    const nextCount = countSoFar + 1;
     this.arrivalCounts.set(node.id, nextCount);
 
     if (cfg.maxArrivals === null || nextCount < cfg.maxArrivals) {
       const interArrival = Math.max(
         1e-6,
-        sampleDistribution(cfg.arrivalDist, nodeRng)
+        sampleDistribution(cfg.arrivalDist, nodeRng, {
+          formulaVars: this.buildFormulaContext(undefined, { arrivals: nextCount }),
+          empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:arrival`),
+        })
       );
       const nextTime = this.clock + interArrival;
       if (nextTime <= this.model.settings.horizon) {
@@ -750,10 +959,26 @@ export class DiscreteEventEngine {
 
         if (rule.operator === 'sample' && rule.dist) {
           const sampled = Number(
-            sampleDistribution(rule.dist, this.rng).toFixed(3)
+            sampleDistribution(rule.dist, this.rng, {
+              formulaVars: this.buildFormulaContext(entity),
+              empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:assign:${rule.id}`),
+            }).toFixed(3)
           );
           entity.attributes[key] = sampled;
           changes.push(`${key}=${sampled}`);
+        } else if (rule.operator === 'formula' && rule.expression?.trim()) {
+          try {
+            const val = evaluateSafeFormula(
+              rule.expression,
+              this.buildFormulaContext(entity),
+              { allowUnknownAttr: true, rng: this.rng }
+            );
+            const rounded = Number(val.toFixed(4));
+            entity.attributes[key] = rounded;
+            changes.push(`${key}=${rounded}`);
+          } catch {
+            // Keep existing value if formula fails at runtime
+          }
         } else if (rule.operator === 'set') {
           if (rule.valueType === 'number') {
             const numVal = Number(rule.value);
@@ -796,6 +1021,27 @@ export class DiscreteEventEngine {
       const p = Math.max(0, Math.min(100, Number(cfg.probability) || 0)) / 100;
       passed = this.rng.next() < p;
       reason = `概率 ${(p * 100).toFixed(0)}% -> ${passed ? '是(True)' : '否(False)'}`;
+    } else if (cfg.mode === 'formula') {
+      try {
+        const res = evaluateSafeFormula(
+          cfg.formulaExpression || '0',
+          this.buildFormulaContext(entity),
+          { allowUnknownAttr: true, rng: this.rng }
+        );
+        passed = Math.abs(res) > 1e-9;
+        reason = `公式(${cfg.formulaExpression || '0'})=${res.toFixed(2)} -> ${passed ? '是(True)' : '否(False)'}`;
+      } catch {
+        passed = false;
+        reason = `公式异常 -> 否(False)`;
+      }
+    } else if (cfg.mode === 'empirical') {
+      const val = drawEmpiricalValue(
+        cfg.empiricalData,
+        this.rng,
+        this.getEmpiricalCursor(`${node.id}:decide`)
+      );
+      passed = val > 0;
+      reason = `实测样本(${val}) -> ${passed ? '是(True)' : '否(False)'}`;
     } else {
       const attrVal = entity.attributes[cfg.attributeKey];
       const rhsRaw = cfg.compareValue;
@@ -853,10 +1099,21 @@ export class DiscreteEventEngine {
     const queue = this.queues.get(node.id)!;
     const stat = this.nodeStats.get(node.id)!;
 
-    const groupKey =
-      cfg.rule === 'by-attribute' && cfg.matchAttribute.trim()
-        ? String(entity.attributes[cfg.matchAttribute.trim()] ?? '__empty__')
-        : '__any__';
+    let groupKey = '__any__';
+    if (cfg.rule === 'by-attribute' && cfg.matchAttribute.trim()) {
+      groupKey = String(entity.attributes[cfg.matchAttribute.trim()] ?? '__empty__');
+    } else if (cfg.rule === 'formula' && cfg.matchFormula?.trim()) {
+      try {
+        const keyNum = evaluateSafeFormula(
+          cfg.matchFormula,
+          this.buildFormulaContext(entity),
+          { allowUnknownAttr: true, rng: this.rng }
+        );
+        groupKey = String(Math.round(keyNum * 1000) / 1000);
+      } catch {
+        groupKey = '__err__';
+      }
+    }
 
     queue.push({
       entityId: entity.id,
@@ -1026,7 +1283,19 @@ export class DiscreteEventEngine {
     }
 
     // Duplicate mode
-    const copies = Math.max(1, Math.floor(cfg.duplicateCount || 1));
+    let copies = Math.max(1, Math.floor(cfg.duplicateCount || 1));
+    if (cfg.duplicateFormula?.trim()) {
+      try {
+        const computed = evaluateSafeFormula(
+          cfg.duplicateFormula,
+          this.buildFormulaContext(entity),
+          { allowUnknownAttr: true, rng: this.rng }
+        );
+        copies = Math.max(0, Math.min(50, Math.round(computed)));
+      } catch {
+        // Fallback to duplicateCount
+      }
+    }
     stat.exits++;
     this.routeEntityFrom(node, entity, 'out');
 
@@ -1102,7 +1371,8 @@ export class DiscreteEventEngine {
       if (
         node.config.mode === 'resource-available' ||
         node.config.mode === 'queue-threshold' ||
-        node.config.mode === 'wip-below'
+        node.config.mode === 'wip-below' ||
+        node.config.mode === 'formula'
       ) {
         this.tryReleaseHoldNode(node);
       }
@@ -1115,6 +1385,26 @@ export class DiscreteEventEngine {
     const cfg = node.config;
 
     if (cfg.mode === 'wait-for-pickup' || cfg.mode === 'clock-interval') {
+      return;
+    }
+
+    if (cfg.mode === 'formula') {
+      const expr = cfg.releaseFormula?.trim();
+      if (!expr) return;
+      const headEntity = this.entities.get(queue[0].entityId);
+      try {
+        const val = evaluateSafeFormula(
+          expr,
+          this.buildFormulaContext(headEntity, { queueLen: queue.length }),
+          { allowUnknownAttr: true, rng: this.rng }
+        );
+        if (Math.abs(val) > 1e-9) {
+          const limit = cfg.releaseLimit > 0 ? cfg.releaseLimit : 1;
+          this.releaseFromHoldNode(node, limit);
+        }
+      } catch {
+        // Skip invalid expression at runtime
+      }
       return;
     }
 
@@ -1250,7 +1540,20 @@ export class DiscreteEventEngine {
       `载体 #${carrier.id} 从「${targetHold?.name ?? '队列'}」拾取 ${picked.length} 个实体`
     );
 
-    const dwell = Math.max(0, Number(cfg.dwellTime) || 0);
+    let dwell = Math.max(0, Number(cfg.dwellTime) || 0);
+    if (cfg.dwellFormula?.trim()) {
+      try {
+        dwell = Math.max(
+          0,
+          evaluateSafeFormula(cfg.dwellFormula, this.buildFormulaContext(carrier), {
+            allowUnknownAttr: true,
+            rng: this.rng,
+          })
+        );
+      } catch {
+        // Fallback to dwellTime
+      }
+    }
     if (dwell > 0) {
       const svc = this.inService.get(node.id)!;
       svc.push({ entityId: carrier.id, startedAt: this.clock, duration: dwell });
@@ -1333,7 +1636,13 @@ export class DiscreteEventEngine {
       const num = Number(raw);
       if (Number.isFinite(num) && num >= 0) return num;
     }
-    return Math.max(0, sampleDistribution(node.config.delayDist, this.rng));
+    return Math.max(
+      0,
+      sampleDistribution(node.config.delayDist, this.rng, {
+        formulaVars: this.buildFormulaContext(entity),
+        empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:delay`),
+      })
+    );
   }
 
   private handleEnterProcess(node: ProcessNode, entity: SimEntity): void {
@@ -1536,28 +1845,54 @@ export class DiscreteEventEngine {
     }
   }
 
-  private buildFormulaContext(entity: SimEntity): Record<string, number> {
-    const age = this.clock - entity.createdAt;
+  private numericAttrsToFormulaMap(attrs: Record<string, AttributeValue>): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        out[`attr.${k}`] = v;
+        out[`attr_${k}`] = v;
+      }
+    }
+    return out;
+  }
+
+  private buildFormulaContext(
+    entity?: SimEntity,
+    extra: Record<string, number> = {}
+  ): Record<string, number> {
+    const age = entity ? this.clock - entity.createdAt : 0;
     const ctx: Record<string, number> = {
       clock: this.clock,
       wip: this.activeEntityIds.size,
       created: this.createdCount,
       disposed: this.disposedCount,
-      entityId: entity.id,
-      entityWait: entity.totalWaitTime,
-      waitTime: entity.totalWaitTime,
-      entityService: entity.totalServiceTime,
+      arrivals: this.createdCount,
+      entityId: entity?.id ?? 0,
+      entityWait: entity?.totalWaitTime ?? 0,
+      waitTime: entity?.totalWaitTime ?? 0,
+      entityService: entity?.totalServiceTime ?? 0,
       entityAge: age,
       cycleTime: age,
-      batchSize: Math.max(1, entity.batchedEntities?.length ?? 1),
+      batchSize: Math.max(1, entity?.batchedEntities?.length ?? 1),
+      queueLen: 0,
     };
     for (const [k, v] of this.globalVars.entries()) {
       ctx[k] = v;
     }
-    for (const [k, v] of Object.entries(entity.attributes)) {
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        ctx[`attr.${k}`] = v;
-        ctx[`attr_${k}`] = v;
+    if (entity) {
+      for (const [k, v] of Object.entries(entity.attributes)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          ctx[`attr.${k}`] = v;
+          ctx[`attr_${k}`] = v;
+          if (!(k in ctx)) {
+            ctx[k] = v;
+          }
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(extra)) {
+      if (Number.isFinite(v)) {
+        ctx[k] = v;
       }
     }
     return ctx;
@@ -1578,6 +1913,7 @@ export class DiscreteEventEngine {
           const ctx = this.buildFormulaContext(entity);
           nextVal = evaluateSafeFormula(rule.expression, ctx, {
             allowUnknownAttr: true,
+            rng: this.rng,
           });
         } catch {
           nextVal = prev;
@@ -1625,7 +1961,10 @@ export class DiscreteEventEngine {
         const ctx = this.buildFormulaContext(entity);
         delay = Math.max(
           0,
-          evaluateSafeFormula(cfg.delayExpression, ctx, { allowUnknownAttr: true })
+          evaluateSafeFormula(cfg.delayExpression, ctx, {
+            allowUnknownAttr: true,
+            rng: this.rng,
+          })
         );
       } catch {
         delay = 0;
@@ -1680,6 +2019,7 @@ export class DiscreteEventEngine {
         const ctx = this.buildFormulaContext(entity);
         const val = evaluateSafeFormula(stmt.expression, ctx, {
           allowUnknownAttr: true,
+          rng: this.rng,
         });
         const rounded = Math.round(val * 10000) / 10000;
         if (stmt.targetType === 'variable') {

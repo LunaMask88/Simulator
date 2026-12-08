@@ -26,7 +26,14 @@ const SYSTEM_INSTRUCTION = `你是一位资深离散事件系统仿真专家（�
     { "id": "gv-2", "name": "totalRevenue", "label": "累计营收", "initialValue": 0, "unit": "¥", "kind": "accumulator" }
   ],
   "nodes": [
-    // 支持的 node.type 包括:
+    {
+      "id": "n-in",
+      "type": "input",
+      "name": "实体到达（简短中文业务名）",
+      "config": {}
+    }
+    // 每个 node 必须包含 id, type, name(具体中文步骤名称，如"收银点单"、"咖啡制作"、"累加营收"、"离开系统"), config
+    // 支持的 node.type 及对应 config 格式如下：
     // 1. "input": config: { entityType, entityColor, arrivalDist, batchSize, maxArrivals: null, firstCreation: 0, initialAttributes: [{ id, key, valueType: "number"|"string"|"distribution", value, dist }] }
     // 2. "process": config: { action: "seize-delay-release"|"delay", resources: [{ resourceId, quantity: 1 }], queueDiscipline: "fifo"|"lifo"|"priority-high"|"priority-low", priorityAttribute: "priority", delaySource: "distribution"|"attribute", delayDist, delayAttribute: "" }
     // 3. "assign": config: { assignments: [{ id, target: "attribute"|"entityType"|"entityColor", key, operator: "set"|"add"|"sub"|"mul"|"sample", valueType: "number"|"string", value, dist }] }
@@ -56,7 +63,7 @@ const SYSTEM_INSTRUCTION = `你是一位资深离散事件系统仿真专家（�
 2. 所有 process 引用的 resourceId 必须存在于 resources 数组中。
 3. 如果涉及营收、成本、罚金或计数统计，请定义对应 variables 并在合适位置加入 variable 或 custom 节点进行实时累加。
 4. 节点总数控制在 5~11 个之间，确保到达率与服务率匹配合理（有适度排队现象，方便用户后续用优化器调优）。
-5. 合法变量名仅使用英文字母与下划线（如 unitRevenue, totalRevenue, orderCost），公式仅使用 + - * / ( ) 与 min/max/abs/round/clamp/if。`;
+5. 合法变量名仅使用英文字母与下划线（如 unitRevenue, totalRevenue, orderCost），公式仅使用 + - * / % ( ) 比较符逻辑符及 min/max/abs/round/clamp/if/sqrt/uniform/exponential/normal/triangular。`;
 
 function extractJsonObject(rawText: string): unknown {
   const cleaned = rawText
@@ -67,28 +74,37 @@ function extractJsonObject(rawText: string): unknown {
   return JSON.parse(cleaned);
 }
 
+interface GenerateFileContext {
+  fileName?: string;
+  fileType?: string;
+  summary?: string;
+}
+
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
   app.post('/api/generate-model', async (req, res) => {
-    const rawPrompt = req.body?.prompt;
-    if (typeof rawPrompt !== 'string') {
-      res.status(400).json({ error: '请提供有效的自然语言建模需求描述。' });
-      return;
-    }
+    const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
+    const rawFile =
+      req.body?.fileContext && typeof req.body.fileContext === 'object'
+        ? (req.body.fileContext as GenerateFileContext)
+        : null;
 
     const prompt = rawPrompt.trim();
-    if (prompt.length < 4) {
-      res.status(400).json({ error: '需求描述过短，请至少输入 4 个字符说明您的系统流程。' });
+    const fileSummary = typeof rawFile?.summary === 'string' ? rawFile.summary.trim() : '';
+    const fileName = typeof rawFile?.fileName === 'string' ? rawFile.fileName.trim() : '';
+
+    if (prompt.length < 4 && fileSummary.length < 4) {
+      res.status(400).json({ error: '请输入至少 4 个字的业务流程描述，或导入有效的业务/数据文件。' });
       return;
     }
-    if (prompt.length > 2000) {
-      res.status(400).json({ error: '需求描述超过 2000 字上限，请精简后重试。' });
+    if (prompt.length > 8000 || fileSummary.length > 10000) {
+      res.status(400).json({ error: '输入内容或文件摘要超过长度上限，请精简后重试。' });
       return;
     }
 
@@ -120,23 +136,33 @@ async function createApp() {
         );
       };
 
+      const userParts: string[] = [];
+      if (prompt) {
+        userParts.push(`用户业务建模需求：\n${prompt}`);
+      }
+      if (fileSummary) {
+        userParts.push(
+          `导入参考文件${fileName ? `（${fileName}）` : ''}解析内容与数据统计：\n${fileSummary}`
+        );
+      }
+      userParts.push('请生成对应的 FlowSim 离散事件仿真模型 JSON。');
+
       const callModel = (modelName: string) =>
         ai.models.generateContent({
           model: modelName,
-          contents: `用户业务建模需求：\n${prompt}\n\n请生成对应的 FlowSim 离散事件仿真模型 JSON。`,
+          contents: userParts.join('\n\n'),
           config: {
             systemInstruction: SYSTEM_INSTRUCTION,
             responseMimeType: 'application/json',
-            ...(modelName.startsWith('gemini-2.5')
-              ? {}
-              : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+            ...(modelName.startsWith('gemini-4')
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
           },
         });
 
       const candidateModels = [
         'gemini-4-hydrogen',
-        'gemini-2.5-flash',
-        'gemini-2.5-flash',
+        'gemini-3.1-flash-lite',
       ];
       let response;
       let lastErr: unknown;

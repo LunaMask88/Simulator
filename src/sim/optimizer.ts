@@ -1,7 +1,7 @@
-import { DiscreteEventEngine } from './engine';
-import { evaluateSafeFormula, validateSafeFormula } from './expr';
-import { SeededRandom } from './prng';
-import type { DistributionConfig, SimModel, SimNode, TimeUnit } from './types';
+import { DiscreteEventEngine } from './engine.ts';
+import { evaluateSafeFormula, validateSafeFormula } from './expr.ts';
+import { SeededRandom } from './prng.ts';
+import type { DistributionConfig, SimModel, SimNode, TimeUnit } from './types.ts';
 
 export type MetricKey =
   | 'avgCycleTime'
@@ -284,6 +284,13 @@ function getDistPrimaryParam(dist: DistributionConfig): number {
       return ((dist.min ?? 1) + (dist.max ?? 2)) / 2;
     case 'triangular':
       return dist.mode ?? ((dist.min ?? 1) + (dist.max ?? 3)) / 2;
+    case 'empirical': {
+      const vals = dist.empirical?.values ?? [];
+      if (vals.length === 0) return 1;
+      return vals.reduce((s, v) => s + v, 0) / vals.length;
+    }
+    case 'formula':
+      return 1;
   }
 }
 
@@ -315,6 +322,18 @@ function setDistPrimaryParam(dist: DistributionConfig, targetValue: number): Dis
         mode: roundVal(safeVal),
         max: roundVal(Math.max(0.1, (dist.max ?? current * 1.3) * ratio)),
       };
+    case 'empirical': {
+      if (!dist.empirical) return dist;
+      return {
+        ...dist,
+        empirical: {
+          ...dist.empirical,
+          values: dist.empirical.values.map((v) => roundVal(Math.max(0.05, v * ratio))),
+        },
+      };
+    }
+    case 'formula':
+      return dist;
   }
 }
 
@@ -343,6 +362,21 @@ function scaleDistribution(dist: DistributionConfig, scale: number): Distributio
         min: roundVal(Math.max(0.05, (dist.min ?? 1) * s)),
         mode: roundVal(Math.max(0.05, (dist.mode ?? 2) * s)),
         max: roundVal(Math.max(0.1, (dist.max ?? 3) * s)),
+      };
+    case 'empirical': {
+      if (!dist.empirical) return dist;
+      return {
+        ...dist,
+        empirical: {
+          ...dist.empirical,
+          values: dist.empirical.values.map((v) => roundVal(Math.max(0.05, v * s))),
+        },
+      };
+    }
+    case 'formula':
+      return {
+        ...dist,
+        formula: dist.formula?.trim() ? `(${dist.formula}) * ${roundVal(s)}` : `${roundVal(s)}`,
       };
   }
 }
@@ -713,7 +747,7 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         defaultStep: 5,
         unit: '%',
       });
-    } else if (node.type === 'input') {
+    } else if (node.type === 'input' && node.config.arrivalDist.type !== 'formula') {
       const cur = roundVal(getDistPrimaryParam(node.config.arrivalDist));
       const step = cur >= 6 ? 2 : cur >= 2 ? 0.5 : 0.2;
       options.push({

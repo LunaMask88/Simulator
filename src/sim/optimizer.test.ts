@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clonePreset } from './presets';
+import { clonePreset } from './presets.ts';
 import {
   applyCandidateToModel,
   buildDefaultOptimizationConfig,
@@ -11,7 +11,7 @@ import {
   validateCustomFormula,
   type EvaluatedMetrics,
   type OptimizationConfig,
-} from './optimizer';
+} from './optimizer.ts';
 
 test('evaluateSafeExpression evaluates arithmetic precedence, parentheses, unary minus, and rejects invalid formulas', () => {
   const vars = {

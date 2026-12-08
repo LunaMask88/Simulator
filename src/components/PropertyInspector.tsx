@@ -1,7 +1,12 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, BookmarkPlus, Check, Code2, Plus, Sigma, Trash2, Unlink } from 'lucide-react';
 import { DistributionEditor } from './DistributionEditor';
-import { evaluateSafeFormula, validateSafeFormula } from '../sim/expr';
+import { EmpiricalDataEditor } from './EmpiricalDataEditor';
+import {
+  evaluateSafeFormula,
+  extractReferencedIdentifiers,
+  validateSafeFormula,
+} from '../sim/expr';
 import type {
   AssignNode,
   AssignmentRule,
@@ -269,7 +274,7 @@ export function PropertyInspector({
                       key={v.id}
                       className="p-2 rounded border border-slate-200 bg-slate-50/70 space-y-1.5"
                     >
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <input
                           type="text"
                           aria-label={`变量标识 ${idx + 1}`}
@@ -280,7 +285,7 @@ export function PropertyInspector({
                             })
                           }
                           placeholder="变量名"
-                          className="w-24 h-6 px-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded"
+                          className="w-[116px] shrink-0 h-6 px-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded"
                         />
                         <input
                           type="text"
@@ -299,7 +304,7 @@ export function PropertyInspector({
                                 variables.filter((item) => item.id !== v.id)
                               )
                             }
-                            className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                            className="p-0.5 shrink-0 text-slate-400 hover:text-rose-600 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -405,6 +410,76 @@ export function PropertyInspector({
     );
   }
 
+  const { knownFormulaVars, formulaSampleVars } = useMemo(() => {
+    const vars = new Set<string>([
+      'clock',
+      'wip',
+      'created',
+      'disposed',
+      'arrivals',
+      'entityId',
+      'entityWait',
+      'waitTime',
+      'entityService',
+      'entityAge',
+      'cycleTime',
+      'batchSize',
+      'queueLen',
+      'attr.priority',
+      'attr_priority',
+      'priority',
+      ...variables.map((v) => v.name).filter(Boolean),
+    ]);
+    const samples: Record<string, number> = {
+      'attr.priority': 2,
+      attr_priority: 2,
+      priority: 2,
+    };
+
+    const addAttr = (rawKey: string, val = 1) => {
+      const k = rawKey.trim();
+      if (!k) return;
+      vars.add(`attr.${k}`);
+      vars.add(`attr_${k}`);
+      vars.add(k);
+      if (!(k in samples)) samples[k] = val;
+      if (!(`attr.${k}` in samples)) samples[`attr.${k}`] = val;
+      if (!(`attr_${k}` in samples)) samples[`attr_${k}`] = val;
+    };
+
+    for (const mn of allNodes) {
+      if (mn.type === 'input') {
+        for (const ia of mn.config.initialAttributes) {
+          addAttr(
+            ia.key,
+            ia.valueType === 'number' && typeof ia.value === 'number' ? ia.value : 1
+          );
+        }
+      } else if (mn.type === 'assign') {
+        for (const r of mn.config.assignments) {
+          if (r.target === 'attribute') {
+            addAttr(r.key, typeof r.value === 'number' ? r.value : 1);
+          }
+        }
+      } else if (mn.type === 'custom') {
+        for (const st of mn.config.statements) {
+          if (st.targetType === 'attribute') {
+            addAttr(st.targetKey, 1);
+          }
+        }
+      }
+    }
+
+    for (const v of variables) {
+      if (v.name) samples[v.name] = v.initialValue;
+    }
+
+    return {
+      knownFormulaVars: Array.from(vars),
+      formulaSampleVars: samples,
+    };
+  }, [allNodes, variables]);
+
   const nodeStats = snapshot.nodeStats[selectedNode.id];
 
   return (
@@ -455,6 +530,8 @@ export function PropertyInspector({
           <InputInspectorSection
             node={selectedNode}
             timeUnit={settings.timeUnit}
+            knownFormulaVars={knownFormulaVars}
+            formulaSampleVars={formulaSampleVars}
             onUpdate={onUpdateNode}
           />
         )}
@@ -465,29 +542,45 @@ export function PropertyInspector({
             node={selectedNode}
             resources={resources}
             timeUnit={settings.timeUnit}
+            knownFormulaVars={knownFormulaVars}
+            formulaSampleVars={formulaSampleVars}
             onUpdate={onUpdateNode}
           />
         )}
 
         {/* ASSIGN INSPECTOR */}
         {selectedNode.type === 'assign' && (
-          <AssignInspectorSection node={selectedNode} onUpdate={onUpdateNode} />
+          <AssignInspectorSection
+            node={selectedNode}
+            knownFormulaVars={knownFormulaVars}
+            formulaSampleVars={formulaSampleVars}
+            onUpdate={onUpdateNode}
+          />
         )}
 
         {/* DECIDE INSPECTOR */}
         {selectedNode.type === 'decide' && (
-          <DecideInspectorSection node={selectedNode} onUpdate={onUpdateNode} />
+          <DecideInspectorSection
+            node={selectedNode}
+            knownFormulaVars={knownFormulaVars}
+            onUpdate={onUpdateNode}
+          />
         )}
 
         {/* BATCH INSPECTOR */}
         {selectedNode.type === 'batch' && (
-          <BatchInspectorSection node={selectedNode} onUpdate={onUpdateNode} />
+          <BatchInspectorSection
+            node={selectedNode}
+            knownFormulaVars={knownFormulaVars}
+            onUpdate={onUpdateNode}
+          />
         )}
 
         {/* DISBATCH INSPECTOR */}
         {selectedNode.type === 'disbatch' && (
           <DisbatchInspectorSection
             node={selectedNode}
+            knownFormulaVars={knownFormulaVars}
             onUpdate={onUpdateNode}
           />
         )}
@@ -498,6 +591,7 @@ export function PropertyInspector({
             node={selectedNode}
             resources={resources}
             timeUnit={settings.timeUnit}
+            knownFormulaVars={knownFormulaVars}
             onUpdate={onUpdateNode}
           />
         )}
@@ -508,6 +602,7 @@ export function PropertyInspector({
             node={selectedNode}
             allNodes={allNodes}
             timeUnit={settings.timeUnit}
+            knownFormulaVars={knownFormulaVars}
             onUpdate={onUpdateNode}
           />
         )}
@@ -517,6 +612,7 @@ export function PropertyInspector({
           <VariableInspectorSection
             node={selectedNode}
             variables={variables}
+            knownFormulaVars={knownFormulaVars}
             snapshot={snapshot}
             onUpdate={onUpdateNode}
             onUpdateVariables={onUpdateVariables}
@@ -528,8 +624,11 @@ export function PropertyInspector({
           <CustomInspectorSection
             node={selectedNode}
             variables={variables}
+            knownFormulaVars={knownFormulaVars}
+            formulaSampleVars={formulaSampleVars}
             timeUnit={settings.timeUnit}
             onUpdate={onUpdateNode}
+            onUpdateVariables={onUpdateVariables}
             onSaveCustomTemplate={onSaveCustomTemplate}
           />
         )}
@@ -639,10 +738,14 @@ export function PropertyInspector({
 function InputInspectorSection({
   node,
   timeUnit,
+  knownFormulaVars,
+  formulaSampleVars,
   onUpdate,
 }: {
   node: InputNode;
   timeUnit: SimSettings['timeUnit'];
+  knownFormulaVars: string[];
+  formulaSampleVars: Record<string, number>;
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
@@ -706,6 +809,8 @@ function InputInspectorSection({
           label="到达间隔时间 (Arrival Pattern)"
           unit={timeUnit}
           value={cfg.arrivalDist}
+          knownFormulaVars={knownFormulaVars}
+          formulaSampleVars={formulaSampleVars}
           onChange={(arrivalDist) => updateCfg({ arrivalDist })}
         />
       </div>
@@ -794,94 +899,129 @@ function InputInspectorSection({
           <p className="text-[11px] text-slate-400">暂无初始属性。</p>
         ) : (
           <div className="space-y-2">
-            {cfg.initialAttributes.map((attr, idx) => (
-              <div
-                key={attr.id}
-                className="p-2 rounded border border-slate-200 bg-slate-50/60 space-y-1.5"
-              >
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    aria-label="属性名"
-                    placeholder="属性名"
-                    value={attr.key}
-                    onChange={(e) => {
-                      const next = [...cfg.initialAttributes];
-                      next[idx] = { ...attr, key: e.target.value };
-                      updateCfg({ initialAttributes: next });
-                    }}
-                    className="flex-1 h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
-                  />
-                  <select
-                    aria-label="属性值类型"
-                    value={attr.valueType}
-                    onChange={(e) => {
-                      const vt = e.target.value as AttributeInit['valueType'];
-                      const next = [...cfg.initialAttributes];
-                      next[idx] = {
-                        ...attr,
-                        valueType: vt,
-                        dist:
-                          vt === 'distribution'
-                            ? attr.dist ?? { type: 'uniform', min: 1, max: 10 }
-                            : undefined,
-                      };
-                      updateCfg({ initialAttributes: next });
-                    }}
-                    className="h-7 px-1.5 text-[11px] bg-white border border-slate-200 rounded"
-                  >
-                    <option value="number">数值</option>
-                    <option value="string">文本</option>
-                    <option value="distribution">随机</option>
-                  </select>
-                  <button
-                    type="button"
-                    aria-label={`移除初始属性 ${attr.key}`}
-                    onClick={() =>
-                      updateCfg({
-                        initialAttributes: cfg.initialAttributes.filter(
-                          (a) => a.id !== attr.id
-                        ),
-                      })
-                    }
-                    className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+            {cfg.initialAttributes.map((attr, idx) => {
+              const attrFormulaErr =
+                attr.valueType === 'formula'
+                  ? validateSafeFormula(attr.expression || '', knownFormulaVars, {
+                      allowUnknownAttr: true,
+                    })
+                  : null;
+              return (
+                <div
+                  key={attr.id}
+                  className="p-2 rounded border border-slate-200 bg-slate-50/60 space-y-1.5"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      aria-label="属性名"
+                      placeholder="属性名"
+                      value={attr.key}
+                      onChange={(e) => {
+                        const next = [...cfg.initialAttributes];
+                        next[idx] = { ...attr, key: e.target.value };
+                        updateCfg({ initialAttributes: next });
+                      }}
+                      className="flex-1 h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
+                    />
+                    <select
+                      aria-label="属性值类型"
+                      value={attr.valueType}
+                      onChange={(e) => {
+                        const vt = e.target.value as AttributeInit['valueType'];
+                        const next = [...cfg.initialAttributes];
+                        next[idx] = {
+                          ...attr,
+                          valueType: vt,
+                          dist:
+                            vt === 'distribution'
+                              ? attr.dist ?? { type: 'uniform', min: 1, max: 10 }
+                              : undefined,
+                          expression:
+                            vt === 'formula'
+                              ? attr.expression ?? 'if(rand() < 0.3, 2, 1)'
+                              : attr.expression,
+                        };
+                        updateCfg({ initialAttributes: next });
+                      }}
+                      className="h-7 px-1.5 text-[11px] bg-white border border-slate-200 rounded"
+                    >
+                      <option value="number">数值</option>
+                      <option value="string">文本</option>
+                      <option value="distribution">随机/实测</option>
+                      <option value="formula">自定义函数</option>
+                    </select>
+                    <button
+                      type="button"
+                      aria-label={`移除初始属性 ${attr.key}`}
+                      onClick={() =>
+                        updateCfg({
+                          initialAttributes: cfg.initialAttributes.filter(
+                            (a) => a.id !== attr.id
+                          ),
+                        })
+                      }
+                      className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
 
-                {attr.valueType !== 'distribution' ? (
-                  <input
-                    type={attr.valueType === 'number' ? 'number' : 'text'}
-                    aria-label="初始属性值"
-                    value={attr.value ?? ''}
-                    onChange={(e) => {
-                      const next = [...cfg.initialAttributes];
-                      next[idx] = {
-                        ...attr,
-                        value:
-                          attr.valueType === 'number'
-                            ? Number(e.target.value)
-                            : e.target.value,
-                      };
-                      updateCfg({ initialAttributes: next });
-                    }}
-                    className="w-full h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
-                  />
-                ) : (
-                  <DistributionEditor
-                    idPrefix={`init-attr-${attr.id}`}
-                    label="随机初始值分布"
-                    value={attr.dist ?? { type: 'uniform', min: 1, max: 10 }}
-                    onChange={(dist) => {
-                      const next = [...cfg.initialAttributes];
-                      next[idx] = { ...attr, dist };
-                      updateCfg({ initialAttributes: next });
-                    }}
-                  />
-                )}
-              </div>
-            ))}
+                  {attr.valueType === 'distribution' ? (
+                    <DistributionEditor
+                      idPrefix={`init-attr-${attr.id}`}
+                      label="随机初始值 / 实测数据"
+                      value={attr.dist ?? { type: 'uniform', min: 1, max: 10 }}
+                      knownFormulaVars={knownFormulaVars}
+                      formulaSampleVars={formulaSampleVars}
+                      onChange={(dist) => {
+                        const next = [...cfg.initialAttributes];
+                        next[idx] = { ...attr, dist };
+                        updateCfg({ initialAttributes: next });
+                      }}
+                    />
+                  ) : attr.valueType === 'formula' ? (
+                    <div className="space-y-1">
+                      <input
+                        type="text"
+                        aria-label="初始属性公式"
+                        value={attr.expression ?? ''}
+                        onChange={(e) => {
+                          const next = [...cfg.initialAttributes];
+                          next[idx] = { ...attr, expression: e.target.value };
+                          updateCfg({ initialAttributes: next });
+                        }}
+                        placeholder="如: if(rand() < 0.25, 2, 1)"
+                        className={`w-full h-7 px-2 text-xs font-mono bg-white border rounded ${
+                          attrFormulaErr ? 'border-rose-400' : 'border-slate-200'
+                        }`}
+                      />
+                      {attrFormulaErr && (
+                        <p className="text-[10px] text-rose-600">{attrFormulaErr}</p>
+                      )}
+                    </div>
+                  ) : (
+                    <input
+                      type={attr.valueType === 'number' ? 'number' : 'text'}
+                      aria-label="初始属性值"
+                      value={attr.value ?? ''}
+                      onChange={(e) => {
+                        const next = [...cfg.initialAttributes];
+                        next[idx] = {
+                          ...attr,
+                          value:
+                            attr.valueType === 'number'
+                              ? Number(e.target.value)
+                              : e.target.value,
+                        };
+                        updateCfg({ initialAttributes: next });
+                      }}
+                      className="w-full h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
+                    />
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -893,11 +1033,15 @@ function ProcessInspectorSection({
   node,
   resources,
   timeUnit,
+  knownFormulaVars,
+  formulaSampleVars,
   onUpdate,
 }: {
   node: ProcessNode;
   resources: ResourceDef[];
   timeUnit: SimSettings['timeUnit'];
+  knownFormulaVars: string[];
+  formulaSampleVars: Record<string, number>;
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
@@ -1079,7 +1223,7 @@ function ProcessInspectorSection({
                   : 'text-slate-600'
               }`}
             >
-              概率分布
+              分布/函数/数据
             </button>
             <button
               type="button"
@@ -1098,9 +1242,11 @@ function ProcessInspectorSection({
         {cfg.delaySource === 'distribution' ? (
           <DistributionEditor
             idPrefix="process-delay"
-            label="处理耗时分布 (Delay Time)"
+            label="处理耗时分布 / 自定义函数 / 实测"
             unit={timeUnit}
             value={cfg.delayDist}
+            knownFormulaVars={knownFormulaVars}
+            formulaSampleVars={formulaSampleVars}
             onChange={(delayDist) => updateCfg({ delayDist })}
           />
         ) : (
@@ -1128,9 +1274,13 @@ function ProcessInspectorSection({
 
 function AssignInspectorSection({
   node,
+  knownFormulaVars,
+  formulaSampleVars,
   onUpdate,
 }: {
   node: AssignNode;
+  knownFormulaVars: string[];
+  formulaSampleVars: Record<string, number>;
   onUpdate: (next: SimNode) => void;
 }) {
   const rules = node.config.assignments;
@@ -1179,6 +1329,12 @@ function AssignInspectorSection({
               next[idx] = { ...rule, ...patch };
               setRules(next);
             };
+            const ruleFormulaErr =
+              rule.operator === 'formula'
+                ? validateSafeFormula(rule.expression || '', knownFormulaVars, {
+                    allowUnknownAttr: true,
+                  })
+                : null;
             return (
               <div
                 key={rule.id}
@@ -1233,6 +1389,10 @@ function AssignInspectorSection({
                               op === 'sample'
                                 ? rule.dist ?? { type: 'uniform', min: 1, max: 5 }
                                 : rule.dist,
+                            expression:
+                              op === 'formula'
+                                ? rule.expression ?? 'attr.priority + 1'
+                                : rule.expression,
                           });
                         }}
                         className="h-7 px-1.5 text-xs bg-white border border-slate-200 rounded"
@@ -1241,17 +1401,36 @@ function AssignInspectorSection({
                         <option value="add">增加 (+=)</option>
                         <option value="sub">减少 (-=)</option>
                         <option value="mul">乘以 (*=)</option>
-                        <option value="sample">随机采样</option>
+                        <option value="sample">随机/实测采样</option>
+                        <option value="formula">自定义公式 (=)</option>
                       </select>
                     </div>
 
                     {rule.operator === 'sample' ? (
                       <DistributionEditor
                         idPrefix={`asg-${rule.id}`}
-                        label="采样分布"
+                        label="采样分布 / 实测数据"
                         value={rule.dist ?? { type: 'uniform', min: 1, max: 5 }}
+                        knownFormulaVars={knownFormulaVars}
+                        formulaSampleVars={formulaSampleVars}
                         onChange={(dist) => updateRule({ dist })}
                       />
+                    ) : rule.operator === 'formula' ? (
+                      <div className="space-y-1">
+                        <input
+                          type="text"
+                          aria-label="赋值公式"
+                          value={rule.expression ?? ''}
+                          onChange={(e) => updateRule({ expression: e.target.value })}
+                          placeholder="如: if(cycleTime > 10, attr.priority + 2, 1)"
+                          className={`w-full h-7 px-2 text-xs font-mono bg-white border rounded ${
+                            ruleFormulaErr ? 'border-rose-400' : 'border-slate-200'
+                          }`}
+                        />
+                        {ruleFormulaErr && (
+                          <p className="text-[10px] text-rose-600">{ruleFormulaErr}</p>
+                        )}
+                      </div>
                     ) : (
                       <div className="flex items-center gap-1.5">
                         {rule.operator === 'set' && (
@@ -1330,16 +1509,31 @@ function AssignInspectorSection({
   );
 }
 
+const DECIDE_FORMULA_CHIPS = [
+  { label: '周期超时分流', expr: 'cycleTime > 15 || attr.priority >= 2' },
+  { label: '高在制分流', expr: 'wip > 6 && rand() < 0.5' },
+  { label: '按概率表达式', expr: 'rand() < 0.35' },
+];
+
 function DecideInspectorSection({
   node,
+  knownFormulaVars,
   onUpdate,
 }: {
   node: DecideNode;
+  knownFormulaVars: string[];
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
   const updateCfg = (patch: Partial<DecideNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
+
+  const decideFormulaErr =
+    cfg.mode === 'formula'
+      ? validateSafeFormula(cfg.formulaExpression || '', knownFormulaVars, {
+          allowUnknownAttr: true,
+        })
+      : null;
 
   return (
     <div className="space-y-4">
@@ -1353,17 +1547,33 @@ function DecideInspectorSection({
         <select
           id="decide-mode"
           value={cfg.mode}
-          onChange={(e) =>
-            updateCfg({ mode: e.target.value as DecideNode['config']['mode'] })
-          }
+          onChange={(e) => {
+            const nextMode = e.target.value as DecideNode['config']['mode'];
+            updateCfg({
+              mode: nextMode,
+              formulaExpression:
+                nextMode === 'formula'
+                  ? cfg.formulaExpression ?? 'attr.priority >= 2 && cycleTime < 20'
+                  : cfg.formulaExpression,
+              empiricalData:
+                nextMode === 'empirical'
+                  ? cfg.empiricalData ?? {
+                      mode: 'sequence-loop',
+                      values: [1, 0, 1, 1, 0, 0, 1, 0],
+                    }
+                  : cfg.empiricalData,
+            });
+          }}
           className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
         >
           <option value="probability">按概率分流 (2-Way by Chance)</option>
           <option value="attribute">按实体属性条件 (2-Way by Condition)</option>
+          <option value="formula">自定义判断函数 (Formula)</option>
+          <option value="empirical">导入实测分流数据 (0/1 Trace)</option>
         </select>
       </div>
 
-      {cfg.mode === 'probability' ? (
+      {cfg.mode === 'probability' && (
         <div>
           <div className="flex items-center justify-between text-xs mb-1">
             <label htmlFor="decide-prob" className="font-medium text-slate-600">
@@ -1384,7 +1594,9 @@ function DecideInspectorSection({
             className="w-full accent-blue-600"
           />
         </div>
-      ) : (
+      )}
+
+      {cfg.mode === 'attribute' && (
         <div className="space-y-2.5">
           <div>
             <label
@@ -1444,6 +1656,53 @@ function DecideInspectorSection({
         </div>
       )}
 
+      {cfg.mode === 'formula' && (
+        <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50/70 space-y-2">
+          <label
+            htmlFor="decide-formula-expr"
+            className="block text-[11px] font-medium text-slate-700"
+          >
+            自定义布尔/数值判断公式（结果 &gt; 0 走 True 分支）
+          </label>
+          <input
+            id="decide-formula-expr"
+            type="text"
+            value={cfg.formulaExpression ?? ''}
+            onChange={(e) => updateCfg({ formulaExpression: e.target.value })}
+            placeholder="如: attr.priority >= 2 || wip > 5"
+            className={`w-full h-8 px-2.5 text-xs font-mono bg-white border rounded ${
+              decideFormulaErr ? 'border-rose-400' : 'border-slate-200'
+            }`}
+          />
+          {decideFormulaErr && (
+            <p className="text-[10px] text-rose-600">{decideFormulaErr}</p>
+          )}
+          <div className="flex flex-wrap gap-1">
+            {DECIDE_FORMULA_CHIPS.map((c) => (
+              <button
+                key={c.label}
+                type="button"
+                onClick={() => updateCfg({ formulaExpression: c.expr })}
+                className="px-1.5 py-0.5 text-[10px] rounded border border-slate-200 bg-white hover:bg-blue-50 text-slate-600 cursor-pointer"
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {cfg.mode === 'empirical' && (
+        <EmpiricalDataEditor
+          idPrefix="decide-emp"
+          label="实测分流序列 (非0走True, 0走False)"
+          value={cfg.empiricalData}
+          onChange={(empiricalData) => updateCfg({ empiricalData })}
+          placeholder="输入 1/0 序列或导入 CSV 列，如：1, 0, 1, 1, 0"
+          hint="大于 0 的记录进入 True 上端口，等于 0 的记录进入 False 下端口。"
+        />
+      )}
+
       <div className="text-[11px] text-slate-500 space-y-1 pt-2 border-t border-slate-100">
         <div>右侧上端口 (绿): True 条件成立出口</div>
         <div>右侧下端口 (琥珀): False 条件不成立出口</div>
@@ -1454,14 +1713,23 @@ function DecideInspectorSection({
 
 function BatchInspectorSection({
   node,
+  knownFormulaVars,
   onUpdate,
 }: {
   node: BatchNode;
+  knownFormulaVars: string[];
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
   const updateCfg = (patch: Partial<BatchNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
+
+  const batchFormulaErr =
+    cfg.rule === 'formula'
+      ? validateSafeFormula(cfg.matchFormula || '', knownFormulaVars, {
+          allowUnknownAttr: true,
+        })
+      : null;
 
   return (
     <div className="space-y-4">
@@ -1518,13 +1786,21 @@ function BatchInspectorSection({
         <select
           id="batch-rule"
           value={cfg.rule}
-          onChange={(e) =>
-            updateCfg({ rule: e.target.value as BatchNode['config']['rule'] })
-          }
+          onChange={(e) => {
+            const nextRule = e.target.value as BatchNode['config']['rule'];
+            updateCfg({
+              rule: nextRule,
+              matchFormula:
+                nextRule === 'formula'
+                  ? cfg.matchFormula ?? 'attr.priority >= 2 ? 1 : 0'
+                  : cfg.matchFormula,
+            });
+          }}
           className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
         >
           <option value="any">任意实体凑满成批 (Any Entity)</option>
           <option value="by-attribute">按相同属性值分组 (By Attribute)</option>
+          <option value="formula">按自定义函数分组 (By Formula)</option>
         </select>
       </div>
 
@@ -1544,6 +1820,30 @@ function BatchInspectorSection({
             placeholder="例如: batchCode"
             className="w-full h-8 px-2.5 text-xs font-mono border border-slate-200 rounded-md"
           />
+        </div>
+      )}
+
+      {cfg.rule === 'formula' && (
+        <div className="space-y-1">
+          <label
+            htmlFor="batch-match-formula"
+            className="block text-[11px] text-slate-500"
+          >
+            自定义分组键函数（相同计算结果实体编入同一组）
+          </label>
+          <input
+            id="batch-match-formula"
+            type="text"
+            value={cfg.matchFormula ?? ''}
+            onChange={(e) => updateCfg({ matchFormula: e.target.value })}
+            placeholder="例如: attr.priority >= 2 ? 1 : 0"
+            className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+              batchFormulaErr ? 'border-rose-400' : 'border-slate-200'
+            }`}
+          />
+          {batchFormulaErr && (
+            <p className="text-[10px] text-rose-600">{batchFormulaErr}</p>
+          )}
         </div>
       )}
 
@@ -1592,14 +1892,23 @@ function BatchInspectorSection({
 
 function DisbatchInspectorSection({
   node,
+  knownFormulaVars,
   onUpdate,
 }: {
   node: DisbatchNode;
+  knownFormulaVars: string[];
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
   const updateCfg = (patch: Partial<DisbatchNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
+
+  const dupFormulaErr =
+    cfg.mode === 'duplicate' && cfg.duplicateFormula?.trim()
+      ? validateSafeFormula(cfg.duplicateFormula, knownFormulaVars, {
+          allowUnknownAttr: true,
+        })
+      : null;
 
   return (
     <div className="space-y-4">
@@ -1636,26 +1945,49 @@ function DisbatchInspectorSection({
           <span>子实体继承打包期间被修改的批次属性</span>
         </label>
       ) : (
-        <div>
-          <label
-            htmlFor="disbatch-dup-count"
-            className="block text-xs font-medium text-slate-600 mb-1"
-          >
-            额外复制份数
-          </label>
-          <input
-            id="disbatch-dup-count"
-            type="number"
-            min={1}
-            max={20}
-            value={cfg.duplicateCount}
-            onChange={(e) =>
-              updateCfg({
-                duplicateCount: Math.max(1, Number(e.target.value) || 1),
-              })
-            }
-            className="w-full h-8 px-2.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
-          />
+        <div className="space-y-3">
+          <div>
+            <label
+              htmlFor="disbatch-dup-count"
+              className="block text-xs font-medium text-slate-600 mb-1"
+            >
+              默认额外复制份数
+            </label>
+            <input
+              id="disbatch-dup-count"
+              type="number"
+              min={1}
+              max={20}
+              value={cfg.duplicateCount}
+              onChange={(e) =>
+                updateCfg({
+                  duplicateCount: Math.max(1, Number(e.target.value) || 1),
+                })
+              }
+              className="w-full h-8 px-2.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
+            />
+          </div>
+          <div className="space-y-1">
+            <label
+              htmlFor="disbatch-dup-formula"
+              className="block text-[11px] text-slate-500"
+            >
+              动态复制份数函数 (可选，覆盖上方默认值)
+            </label>
+            <input
+              id="disbatch-dup-formula"
+              type="text"
+              value={cfg.duplicateFormula ?? ''}
+              onChange={(e) => updateCfg({ duplicateFormula: e.target.value })}
+              placeholder="留空用固定份数；如: max(1, attr.priority)"
+              className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+                dupFormulaErr ? 'border-rose-400' : 'border-slate-200'
+              }`}
+            />
+            {dupFormulaErr && (
+              <p className="text-[10px] text-rose-600">{dupFormulaErr}</p>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -1666,16 +1998,25 @@ function HoldInspectorSection({
   node,
   resources,
   timeUnit,
+  knownFormulaVars,
   onUpdate,
 }: {
   node: HoldNode;
   resources: ResourceDef[];
   timeUnit: SimSettings['timeUnit'];
+  knownFormulaVars: string[];
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
   const updateCfg = (patch: Partial<HoldNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
+
+  const holdFormulaErr =
+    cfg.mode === 'formula'
+      ? validateSafeFormula(cfg.releaseFormula || '', knownFormulaVars, {
+          allowUnknownAttr: true,
+        })
+      : null;
 
   return (
     <div className="space-y-4">
@@ -1689,7 +2030,16 @@ function HoldInspectorSection({
         <select
           id="hold-mode"
           value={cfg.mode}
-          onChange={(e) => updateCfg({ mode: e.target.value as HoldMode })}
+          onChange={(e) => {
+            const nextMode = e.target.value as HoldMode;
+            updateCfg({
+              mode: nextMode,
+              releaseFormula:
+                nextMode === 'formula'
+                  ? cfg.releaseFormula ?? 'queueLen >= 3 || wip < 8'
+                  : cfg.releaseFormula,
+            });
+          }}
           className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
         >
           <option value="wait-for-pickup">等待 Pick-Up 拾取 (候车/货架)</option>
@@ -1697,6 +2047,7 @@ function HoldInspectorSection({
           <option value="queue-threshold">扫描条件: 队列凑满阈值放行</option>
           <option value="wip-below">扫描条件: 下游 WIP 低于上限放行</option>
           <option value="clock-interval">定时闸门: 固定时间周期放行</option>
+          <option value="formula">自定义放行条件 (Custom Formula)</option>
         </select>
       </div>
 
@@ -1893,6 +2244,55 @@ function HoldInspectorSection({
           </div>
         </div>
       )}
+
+      {cfg.mode === 'formula' && (
+        <div className="space-y-2.5 pt-2 border-t border-slate-100">
+          <div className="space-y-1">
+            <label
+              htmlFor="hold-release-formula"
+              className="block text-[11px] text-slate-600 font-medium"
+            >
+              自定义放行判断公式 (&gt; 0 时放行队首实体)
+            </label>
+            <input
+              id="hold-release-formula"
+              type="text"
+              value={cfg.releaseFormula ?? ''}
+              onChange={(e) => updateCfg({ releaseFormula: e.target.value })}
+              placeholder="如: queueLen >= 3 || attr.priority >= 3"
+              className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+                holdFormulaErr ? 'border-rose-400' : 'border-slate-200'
+              }`}
+            />
+            {holdFormulaErr && (
+              <p className="text-[10px] text-rose-600">{holdFormulaErr}</p>
+            )}
+            <p className="text-[10px] text-slate-400">
+              可用 <code className="font-mono">queueLen, wip, clock, attr.*</code> 等变量。
+            </p>
+          </div>
+          <div>
+            <label
+              htmlFor="hold-limit-4"
+              className="block text-[11px] text-slate-500 mb-1"
+            >
+              单次放行上限 (0=全放)
+            </label>
+            <input
+              id="hold-limit-4"
+              type="number"
+              min={0}
+              value={cfg.releaseLimit}
+              onChange={(e) =>
+                updateCfg({
+                  releaseLimit: Math.max(0, Number(e.target.value) || 0),
+                })
+              }
+              className="w-full h-8 px-2 text-xs font-mono border border-slate-200 rounded-md"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1901,17 +2301,25 @@ function PickupInspectorSection({
   node,
   allNodes,
   timeUnit,
+  knownFormulaVars,
   onUpdate,
 }: {
   node: PickupNode;
   allNodes: SimNode[];
   timeUnit: SimSettings['timeUnit'];
+  knownFormulaVars: string[];
   onUpdate: (next: SimNode) => void;
 }) {
   const cfg = node.config;
   const updateCfg = (patch: Partial<PickupNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
   const holdNodes = allNodes.filter((n) => n.type === 'hold');
+
+  const dwellFormulaErr = cfg.dwellFormula?.trim()
+    ? validateSafeFormula(cfg.dwellFormula, knownFormulaVars, {
+        allowUnknownAttr: true,
+      })
+    : null;
 
   return (
     <div className="space-y-4">
@@ -1962,7 +2370,7 @@ function PickupInspectorSection({
             htmlFor="pickup-dwell"
             className="block text-[11px] text-slate-500 mb-1"
           >
-            停靠装卸耗时 ({timeUnit})
+            固定停靠耗时 ({timeUnit})
           </label>
           <input
             id="pickup-dwell"
@@ -1976,6 +2384,28 @@ function PickupInspectorSection({
             className="w-full h-8 px-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
           />
         </div>
+      </div>
+
+      <div className="space-y-1">
+        <label
+          htmlFor="pickup-dwell-formula"
+          className="block text-[11px] text-slate-500"
+        >
+          动态装卸耗时公式 (可选，覆盖固定停靠耗时)
+        </label>
+        <input
+          id="pickup-dwell-formula"
+          type="text"
+          value={cfg.dwellFormula ?? ''}
+          onChange={(e) => updateCfg({ dwellFormula: e.target.value })}
+          placeholder="如: 0.5 + 0.2 * batchSize"
+          className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+            dwellFormulaErr ? 'border-rose-400' : 'border-slate-200'
+          }`}
+        />
+        {dwellFormulaErr && (
+          <p className="text-[10px] text-rose-600">{dwellFormulaErr}</p>
+        )}
       </div>
 
       <div>
@@ -2055,12 +2485,14 @@ function OutputInspectorSection({
 function VariableInspectorSection({
   node,
   variables,
+  knownFormulaVars,
   snapshot,
   onUpdate,
   onUpdateVariables,
 }: {
   node: VariableNode;
   variables: GlobalVariableDef[];
+  knownFormulaVars: string[];
   snapshot: SimSnapshot;
   onUpdate: (next: SimNode) => void;
   onUpdateVariables?: (next: GlobalVariableDef[]) => void;
@@ -2069,20 +2501,7 @@ function VariableInspectorSection({
   const setRules = (nextRules: VariableRule[]) =>
     onUpdate({ ...node, config: { rules: nextRules } });
 
-  const knownVarNames = [
-    'clock',
-    'wip',
-    'created',
-    'disposed',
-    'cycleTime',
-    'entityAge',
-    'waitTime',
-    'entityWait',
-    'entityService',
-    'entityId',
-    'batchSize',
-    ...variables.map((v) => v.name),
-  ];
+  const knownVarNames = knownFormulaVars;
 
   const addRule = () => {
     const defaultVar =
@@ -2286,6 +2705,7 @@ const CUSTOM_FUNCTION_PRESETS: Array<{
   description: string;
   delayExpression: string;
   statements: Omit<CustomStatement, 'id'>[];
+  requiredVariables?: Array<Omit<GlobalVariableDef, 'id'>>;
 }> = [
   {
     title: '单件利润核算',
@@ -2304,6 +2724,22 @@ const CUSTOM_FUNCTION_PRESETS: Array<{
         expression: '1',
       },
     ],
+    requiredVariables: [
+      {
+        name: 'unitRevenue',
+        label: '单件基础营收',
+        initialValue: 35,
+        unit: '¥',
+        kind: 'parameter',
+      },
+      {
+        name: 'totalRevenue',
+        label: '累计营收',
+        initialValue: 0,
+        unit: '¥',
+        kind: 'accumulator',
+      },
+    ],
   },
   {
     title: '等待超时提权与罚金',
@@ -2320,6 +2756,15 @@ const CUSTOM_FUNCTION_PRESETS: Array<{
         targetType: 'variable',
         targetKey: 'totalPenalty',
         expression: 'totalPenalty + if(cycleTime > 15, 25, 0)',
+      },
+    ],
+    requiredVariables: [
+      {
+        name: 'totalPenalty',
+        label: '超时累计罚金',
+        initialValue: 0,
+        unit: '¥',
+        kind: 'accumulator',
       },
     ],
   },
@@ -2341,14 +2786,20 @@ const CUSTOM_FUNCTION_PRESETS: Array<{
 function CustomInspectorSection({
   node,
   variables,
+  knownFormulaVars,
+  formulaSampleVars,
   timeUnit,
   onUpdate,
+  onUpdateVariables,
   onSaveCustomTemplate,
 }: {
   node: CustomNode;
   variables: GlobalVariableDef[];
+  knownFormulaVars: string[];
+  formulaSampleVars: Record<string, number>;
   timeUnit: SimSettings['timeUnit'];
   onUpdate: (next: SimNode) => void;
+  onUpdateVariables?: (next: GlobalVariableDef[]) => void;
   onSaveCustomTemplate?: (tpl: CustomModuleTemplate) => void;
 }) {
   const [savedToast, setSavedToast] = useState(false);
@@ -2356,26 +2807,85 @@ function CustomInspectorSection({
   const updateCfg = (patch: Partial<CustomNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
 
-  const knownVarNames = [
-    'clock',
-    'wip',
-    'created',
-    'disposed',
-    'cycleTime',
-    'entityAge',
-    'waitTime',
-    'entityWait',
-    'entityService',
-    'entityId',
-    'batchSize',
-    ...variables.map((v) => v.name),
-  ];
+  const definedVarSet = new Set(variables.map((v) => v.name));
+
+  const quickRegisterGlobalVar = (varName: string) => {
+    if (!onUpdateVariables || !varName.trim()) return;
+    const clean = varName.trim();
+    if (definedVarSet.has(clean)) return;
+    const isParam = /price|cost|fee|rate|unit|budget|limit/i.test(clean);
+    onUpdateVariables([
+      ...variables,
+      {
+        id: `gv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        name: clean,
+        label: clean,
+        initialValue: isParam ? 30 : 0,
+        unit: '¥',
+        kind: isParam ? 'parameter' : 'accumulator',
+      },
+    ]);
+  };
+
+  // Sequential scope tracking matching DiscreteEventEngine.validateModel
+  const statementEvaluations = (() => {
+    const scope = new Set<string>(knownFormulaVars);
+    return cfg.statements.map((st) => {
+      const scopeList = Array.from(scope);
+      const err = validateSafeFormula(st.expression, scopeList, {
+        allowUnknownAttr: true,
+      });
+
+      const missingGlobals = new Set<string>();
+      const refs = extractReferencedIdentifiers(st.expression);
+      for (const id of refs) {
+        if (id.startsWith('attr.') || id.startsWith('attr_')) continue;
+        if (!scope.has(id)) {
+          missingGlobals.add(id);
+        }
+      }
+      if (
+        st.targetType === 'variable' &&
+        st.targetKey.trim() &&
+        !definedVarSet.has(st.targetKey.trim())
+      ) {
+        missingGlobals.add(st.targetKey.trim());
+      }
+
+      const key = st.targetKey.trim();
+      if (key) {
+        if (st.targetType === 'variable') {
+          scope.add(key);
+        } else {
+          scope.add(`attr.${key}`);
+          scope.add(`attr_${key}`);
+          scope.add(key);
+        }
+      }
+
+      return { err, missingGlobals: Array.from(missingGlobals), scopeAfter: Array.from(scope) };
+    });
+  })();
+
+  const finalScopeVars =
+    statementEvaluations.length > 0
+      ? statementEvaluations[statementEvaluations.length - 1].scopeAfter
+      : knownFormulaVars;
 
   const delayErr = cfg.delayExpression.trim()
-    ? validateSafeFormula(cfg.delayExpression, knownVarNames, {
+    ? validateSafeFormula(cfg.delayExpression, finalScopeVars, {
         allowUnknownAttr: true,
       })
     : null;
+
+  const delayMissingGlobals = cfg.delayExpression.trim()
+    ? extractReferencedIdentifiers(cfg.delayExpression).filter(
+        (id) =>
+          !id.startsWith('attr.') &&
+          !id.startsWith('attr_') &&
+          !finalScopeVars.includes(id)
+      )
+    : [];
 
   const addStatement = () => {
     const nextStmt: CustomStatement = {
@@ -2387,15 +2897,26 @@ function CustomInspectorSection({
     updateCfg({ statements: [...cfg.statements, nextStmt] });
   };
 
-  // Dry-run preview with sample entity context
+  // Dry-run preview with synced entity + model context
   const samplePreview = (() => {
     const ctx: Record<string, number> = {
       clock: 60,
-      cycleTime: 18.5,
-      waitTime: 6.2,
+      wip: 4,
+      created: 20,
+      disposed: 16,
+      arrivals: 20,
       entityId: 12,
+      entityWait: 6.2,
+      waitTime: 6.2,
+      entityService: 5.0,
+      entityAge: 18.5,
+      cycleTime: 18.5,
       batchSize: 1,
+      queueLen: 2,
       'attr.priority': 2,
+      attr_priority: 2,
+      priority: 2,
+      ...formulaSampleVars,
     };
     for (const v of variables) {
       ctx[v.name] = v.initialValue;
@@ -2406,31 +2927,68 @@ function CustomInspectorSection({
         const val = evaluateSafeFormula(st.expression, ctx, {
           allowUnknownAttr: true,
         });
-        const key =
-          st.targetType === 'attribute' ? `attr.${st.targetKey}` : st.targetKey;
-        ctx[key] = val;
-        outputs.push({ target: key, value: val.toFixed(2) });
-      } catch {
+        const key = st.targetKey.trim();
+        const displayTarget =
+          st.targetType === 'attribute' ? `attr.${key}` : key;
+        if (key) {
+          if (st.targetType === 'attribute') {
+            ctx[`attr.${key}`] = val;
+            ctx[`attr_${key}`] = val;
+            ctx[key] = val;
+          } else {
+            ctx[key] = val;
+          }
+        }
+        outputs.push({ target: displayTarget, value: val.toFixed(2) });
+      } catch (err) {
         outputs.push({
           target: `${st.targetType === 'attribute' ? 'attr.' : ''}${st.targetKey}`,
-          value: '语法错误',
+          value: err instanceof Error ? err.message : '语法错误',
           error: true,
         });
       }
     }
     let delayText: string | null = null;
+    let delayIsError = false;
     if (cfg.delayExpression.trim()) {
       try {
         delayText = `${Math.max(
           0,
           evaluateSafeFormula(cfg.delayExpression, ctx, { allowUnknownAttr: true })
         ).toFixed(2)} ${timeUnit}`;
-      } catch {
-        delayText = '公式错误';
+      } catch (err) {
+        delayText = err instanceof Error ? err.message : '公式错误';
+        delayIsError = true;
       }
     }
-    return { outputs, delayText };
+    return { outputs, delayText, delayIsError };
   })();
+
+  const handleApplyPreset = (p: (typeof CUSTOM_FUNCTION_PRESETS)[number]) => {
+    if (onUpdateVariables && p.requiredVariables && p.requiredVariables.length > 0) {
+      const additions: GlobalVariableDef[] = [];
+      for (const req of p.requiredVariables) {
+        if (!variables.some((v) => v.name === req.name)) {
+          additions.push({
+            ...req,
+            id: `gv-${Date.now()}-${additions.length}`,
+          });
+        }
+      }
+      if (additions.length > 0) {
+        onUpdateVariables([...variables, ...additions]);
+      }
+    }
+    updateCfg({
+      functionName: p.functionName,
+      description: p.description,
+      delayExpression: p.delayExpression,
+      statements: p.statements.map((s, i) => ({
+        ...s,
+        id: `cs-${Date.now()}-${i}`,
+      })),
+    });
+  };
 
   const handleSaveTemplate = () => {
     if (!onSaveCustomTemplate) return;
@@ -2488,24 +3046,14 @@ function CustomInspectorSection({
       {/* Built-in Function Presets */}
       <div className="space-y-1.5">
         <span className="block text-[11px] font-medium text-slate-500">
-          一键套用常用逻辑函数
+          一键套用常用逻辑函数（自动补全所需全局变量）
         </span>
         <div className="flex flex-wrap gap-1.5">
           {CUSTOM_FUNCTION_PRESETS.map((p) => (
             <button
               key={p.functionName}
               type="button"
-              onClick={() =>
-                updateCfg({
-                  functionName: p.functionName,
-                  description: p.description,
-                  delayExpression: p.delayExpression,
-                  statements: p.statements.map((s, i) => ({
-                    ...s,
-                    id: `cs-${Date.now()}-${i}`,
-                  })),
-                })
-              }
+              onClick={() => handleApplyPreset(p)}
               className="px-2 py-1 text-[11px] rounded border border-slate-200 bg-slate-50 hover:bg-fuchsia-50 hover:border-fuchsia-300 text-slate-700 cursor-pointer"
             >
               {p.title}
@@ -2532,7 +3080,7 @@ function CustomInspectorSection({
         </div>
 
         <p className="text-[10px] text-slate-500 leading-relaxed">
-          支持四则运算、比较符及安全函数 <code className="font-mono">if(cond, a, b)</code>、<code className="font-mono">min</code>、<code className="font-mono">max</code>、<code className="font-mono">clamp</code>、<code className="font-mono">round</code>。可用内置变量：<code className="font-mono">clock</code>、<code className="font-mono">cycleTime</code>、<code className="font-mono">waitTime</code>、<code className="font-mono">batchSize</code>、<code className="font-mono">attr.*</code> 及所有全局变量。
+          支持四则、取模 <code className="font-mono">%</code>、逻辑 <code className="font-mono">&amp;&amp; || !</code>、三元 <code className="font-mono">?:</code> 与函数 <code className="font-mono">if/min/max/clamp/sqrt/pow/uniform/normal</code>。内置变量：<code className="font-mono">clock, wip, arrivals, cycleTime, waitTime, batchSize, attr.*</code>。
         </p>
 
         {cfg.statements.length === 0 ? (
@@ -2545,9 +3093,9 @@ function CustomInspectorSection({
                 next[idx] = { ...st, ...patch };
                 updateCfg({ statements: next });
               };
-              const stmtErr = validateSafeFormula(st.expression, knownVarNames, {
-                allowUnknownAttr: true,
-              });
+              const stmtEval = statementEvaluations[idx];
+              const stmtErr = stmtEval?.err ?? null;
+              const missingVars = stmtEval?.missingGlobals ?? [];
               return (
                 <div
                   key={st.id}
@@ -2606,6 +3154,20 @@ function CustomInspectorSection({
                     />
                   </div>
                   {stmtErr && <p className="text-[10px] text-rose-600">{stmtErr}</p>}
+                  {onUpdateVariables && missingVars.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {missingVars.map((mv) => (
+                        <button
+                          key={mv}
+                          type="button"
+                          onClick={() => quickRegisterGlobalVar(mv)}
+                          className="text-[11px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                        >
+                          + 将 “{mv}” 注册为全局变量
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -2632,12 +3194,26 @@ function CustomInspectorSection({
           }`}
         />
         {delayErr && <p className="text-[10px] text-rose-600">{delayErr}</p>}
+        {onUpdateVariables && delayMissingGlobals.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {delayMissingGlobals.map((mv) => (
+              <button
+                key={mv}
+                type="button"
+                onClick={() => quickRegisterGlobalVar(mv)}
+                className="text-[11px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+              >
+                + 将 “{mv}” 注册为全局变量
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Sample Dry-Run Verification */}
       <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-1">
         <div className="text-[10px] font-medium text-slate-500">
-          试算预览 (clock=60, cycleTime=18.5, attr.priority=2)
+          试算预览 (clock=60, wip=4, cycleTime=18.5, attr.priority=2)
         </div>
         <div className="font-mono text-[11px] space-y-0.5">
           {samplePreview.outputs.map((o, i) => (
@@ -2649,7 +3225,7 @@ function CustomInspectorSection({
             </div>
           ))}
           {samplePreview.delayText && (
-            <div className="text-fuchsia-700">
+            <div className={samplePreview.delayIsError ? 'text-rose-600' : 'text-fuchsia-700'}>
               动态延时 → <strong>{samplePreview.delayText}</strong>
             </div>
           )}

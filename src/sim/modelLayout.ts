@@ -8,7 +8,7 @@ import type {
   SimModel,
   SimNode,
   TimeUnit,
-} from './types';
+} from './types.ts';
 
 const VALID_NODE_TYPES = new Set<NodeType>([
   'input',
@@ -34,9 +34,39 @@ const PALETTE_COLORS = [
   '#4F46E5',
 ];
 
+function sanitizeEmpirical(raw: unknown): {
+  mode: 'sequence-loop' | 'random-sample';
+  values: number[];
+  dataName?: string;
+} {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const rawVals = Array.isArray(obj.values) ? obj.values : [];
+  const values = rawVals
+    .map((v) => Number(v))
+    .filter((n) => Number.isFinite(n) && n >= 0)
+    .slice(0, 2000);
+  return {
+    mode: obj.mode === 'sequence-loop' ? 'sequence-loop' : 'random-sample',
+    values: values.length > 0 ? values : [1, 2, 3],
+    dataName: typeof obj.dataName === 'string' ? obj.dataName.slice(0, 60) : undefined,
+  };
+}
+
 function sanitizeDist(raw: unknown, fallbackMean = 3): DistributionConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const type = String(obj.type ?? 'exponential');
+  if (type === 'formula') {
+    return {
+      type: 'formula',
+      formula: String(obj.formula ?? String(fallbackMean)).slice(0, 300) || String(fallbackMean),
+    };
+  }
+  if (type === 'empirical') {
+    return {
+      type: 'empirical',
+      empirical: sanitizeEmpirical(obj.empirical),
+    };
+  }
   if (type === 'constant') {
     const val = Number(obj.value ?? obj.mean ?? fallbackMean);
     return { type: 'constant', value: Math.max(0.1, Number.isFinite(val) ? val : fallbackMean) };
@@ -155,17 +185,32 @@ export function autoLayoutNodes(nodes: SimNode[], edges: SimEdge[]): SimNode[] {
   const positioned = new Map<string, { x: number; y: number }>();
 
   const sortedDepths = Array.from(columns.keys()).sort((a, b) => a - b);
+  const bands = new Map<number, number[]>();
   for (const d of sortedDepths) {
-    const colNodes = columns.get(d)!;
     const band = Math.floor(d / maxColsPerBand);
-    const colInBand = d % maxColsPerBand;
-    const x = 30 + colInBand * colSpacing;
-    const bandBaseY = 55 + band * 260;
+    const arr = bands.get(band) ?? [];
+    arr.push(d);
+    bands.set(band, arr);
+  }
 
-    colNodes.forEach((n, rowIdx) => {
-      const y = bandBaseY + rowIdx * rowSpacing;
-      positioned.set(n.id, { x, y });
-    });
+  let currentBandY = 55;
+  const sortedBands = Array.from(bands.keys()).sort((a, b) => a - b);
+  for (const band of sortedBands) {
+    const depthsInBand = bands.get(band)!;
+    let maxRowsInBand = 1;
+    for (const d of depthsInBand) {
+      const colNodes = columns.get(d)!;
+      maxRowsInBand = Math.max(maxRowsInBand, colNodes.length);
+      const offsetInBand = d % maxColsPerBand;
+      const colInBand =
+        band % 2 === 1 ? maxColsPerBand - 1 - offsetInBand : offsetInBand;
+      const x = 30 + colInBand * colSpacing;
+      colNodes.forEach((n, rowIdx) => {
+        const y = currentBandY + rowIdx * rowSpacing;
+        positioned.set(n.id, { x, y });
+      });
+    }
+    currentBandY += Math.max(260, maxRowsInBand * rowSpacing + 95);
   }
 
   return nodes.map((n) => {
@@ -246,10 +291,24 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
     if (seenNodeIds.has(id)) id = `${id}-${i + 1}`;
     seenNodeIds.add(id);
 
-    const nodeName = String(no.name ?? `模块 ${i + 1}`).trim().slice(0, 40);
     const cfg = (no.config && typeof no.config === 'object'
       ? no.config
       : {}) as Record<string, unknown>;
+    const DEFAULT_NODE_LABELS: Record<NodeType, string> = {
+      input: cfg.entityType ? `${String(cfg.entityType).slice(0, 14)}到达` : '实体到达',
+      process: '服务处理',
+      assign: '属性赋值',
+      decide: '条件分流',
+      batch: '批次打包',
+      disbatch: '批次拆包',
+      hold: '队列暂存',
+      pickup: '载具装载',
+      variable: '变量统计',
+      custom: cfg.functionName ? String(cfg.functionName).slice(0, 24) : '自定义函数',
+      output: '离开系统',
+    };
+    const rawName = typeof no.name === 'string' ? no.name.trim() : '';
+    const nodeName = (rawName || DEFAULT_NODE_LABELS[type] || `模块 ${i + 1}`).slice(0, 40);
 
     switch (type) {
       case 'input':
@@ -276,7 +335,9 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
               ? cfg.initialAttributes.slice(0, 8).map((a, ai) => {
                   const ao = (a && typeof a === 'object' ? a : {}) as Record<string, unknown>;
                   const vType =
-                    ao.valueType === 'string' || ao.valueType === 'distribution'
+                    ao.valueType === 'string' ||
+                    ao.valueType === 'distribution' ||
+                    ao.valueType === 'formula'
                       ? ao.valueType
                       : 'number';
                   return {
@@ -288,6 +349,8 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                         ? Number(ao.value ?? 1) || 0
                         : String(ao.value ?? ''),
                     dist: vType === 'distribution' ? sanitizeDist(ao.dist, 2) : undefined,
+                    expression:
+                      vType === 'formula' ? String(ao.expression ?? '1').slice(0, 200) : undefined,
                   };
                 })
               : [{ id: `ia-${i}-0`, key: 'priority', valueType: 'number', value: 1 }],
@@ -357,7 +420,13 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                       : 'attribute';
                   const op = String(ao.operator ?? 'set');
                   const operator =
-                    op === 'add' || op === 'sub' || op === 'mul' || op === 'sample' ? op : 'set';
+                    op === 'add' ||
+                    op === 'sub' ||
+                    op === 'mul' ||
+                    op === 'sample' ||
+                    op === 'formula'
+                      ? op
+                      : 'set';
                   return {
                     id: String(ao.id ?? `as-${i}-${ai}`),
                     target,
@@ -369,6 +438,10 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                         ? String(ao.value ?? '')
                         : Number(ao.value ?? 1) || 0,
                     dist: operator === 'sample' ? sanitizeDist(ao.dist, 2) : undefined,
+                    expression:
+                      operator === 'formula'
+                        ? String(ao.expression ?? '1').slice(0, 200)
+                        : undefined,
                   };
                 })
               : [],
@@ -382,6 +455,11 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           comp === '==' || comp === '!=' || comp === '>' || comp === '<' || comp === '<='
             ? comp
             : '>=';
+        const rawMode = String(cfg.mode ?? 'probability');
+        const mode =
+          rawMode === 'attribute' || rawMode === 'formula' || rawMode === 'empirical'
+            ? rawMode
+            : 'probability';
         nodes.push({
           id,
           type: 'decide',
@@ -389,7 +467,7 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           x: 0,
           y: 0,
           config: {
-            mode: cfg.mode === 'attribute' ? 'attribute' : 'probability',
+            mode,
             probability: Math.max(0, Math.min(100, Number(cfg.probability ?? 70) || 70)),
             attributeKey: String(cfg.attributeKey ?? 'priority'),
             comparator,
@@ -397,6 +475,12 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
               typeof cfg.compareValue === 'number' || typeof cfg.compareValue === 'string'
                 ? cfg.compareValue
                 : 5,
+            formulaExpression:
+              mode === 'formula'
+                ? String(cfg.formulaExpression ?? 'attr.priority >= 2').slice(0, 200)
+                : undefined,
+            empiricalData:
+              mode === 'empirical' ? sanitizeEmpirical(cfg.empiricalData) : undefined,
           },
         });
         break;
@@ -412,8 +496,13 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           config: {
             batchSize: Math.max(2, Math.min(50, Math.round(Number(cfg.batchSize ?? 4) || 4))),
             batchType: cfg.batchType === 'permanent' ? 'permanent' : 'temporary',
-            rule: cfg.rule === 'by-attribute' ? 'by-attribute' : 'any',
+            rule:
+              cfg.rule === 'by-attribute' || cfg.rule === 'formula' ? cfg.rule : 'any',
             matchAttribute: String(cfg.matchAttribute ?? ''),
+            matchFormula:
+              cfg.rule === 'formula'
+                ? String(cfg.matchFormula ?? 'attr.priority').slice(0, 200)
+                : undefined,
             attributeRule:
               cfg.attributeRule === 'last' || cfg.attributeRule === 'sum'
                 ? cfg.attributeRule
@@ -434,6 +523,10 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           config: {
             mode: cfg.mode === 'duplicate' ? 'duplicate' : 'split-batch',
             duplicateCount: Math.max(1, Math.min(10, Math.round(Number(cfg.duplicateCount ?? 1) || 1))),
+            duplicateFormula:
+              typeof cfg.duplicateFormula === 'string'
+                ? cfg.duplicateFormula.slice(0, 160)
+                : undefined,
             inheritBatchAttributes: Boolean(cfg.inheritBatchAttributes),
           },
         });
@@ -445,7 +538,8 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           mode === 'resource-available' ||
           mode === 'queue-threshold' ||
           mode === 'wip-below' ||
-          mode === 'clock-interval'
+          mode === 'clock-interval' ||
+          mode === 'formula'
             ? mode
             : 'wait-for-pickup';
         const qd = String(cfg.queueDiscipline ?? 'fifo');
@@ -466,6 +560,10 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
             threshold: Math.max(1, Math.round(Number(cfg.threshold ?? 1) || 1)),
             interval: Math.max(1, Number(cfg.interval ?? 10) || 10),
             releaseLimit: Math.max(0, Math.round(Number(cfg.releaseLimit ?? 0) || 0)),
+            releaseFormula:
+              validMode === 'formula'
+                ? String(cfg.releaseFormula ?? 'queueLen >= 3').slice(0, 200)
+                : undefined,
           },
         });
         break;
@@ -487,6 +585,10 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                 : 'batch-into-carrier',
             loadCountAttribute: String(cfg.loadCountAttribute ?? 'loadCount'),
             dwellTime: Math.max(0, Number(cfg.dwellTime ?? 1) || 0),
+            dwellFormula:
+              typeof cfg.dwellFormula === 'string'
+                ? cfg.dwellFormula.slice(0, 160)
+                : undefined,
           },
         });
         break;
@@ -570,21 +672,30 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
     }
   }
 
-  // Ensure every Variable node's variableName exists in model.variables
+  // Ensure every Variable and Custom node's target variableName exists in model.variables
   const varNameSet = new Set(variables.map((v) => v.name));
+  const registerAutoVar = (varName: string) => {
+    if (varName && !varNameSet.has(varName)) {
+      varNameSet.add(varName);
+      variables.push({
+        id: `gv-auto-${variables.length + 1}`,
+        name: varName,
+        label: varName,
+        initialValue: 0,
+        unit: '',
+        kind: 'accumulator',
+      });
+    }
+  };
   for (const n of nodes) {
     if (n.type === 'variable') {
       for (const r of n.config.rules) {
-        if (r.variableName && !varNameSet.has(r.variableName)) {
-          varNameSet.add(r.variableName);
-          variables.push({
-            id: `gv-auto-${variables.length + 1}`,
-            name: r.variableName,
-            label: r.variableName,
-            initialValue: 0,
-            unit: '',
-            kind: 'accumulator',
-          });
+        registerAutoVar(r.variableName);
+      }
+    } else if (n.type === 'custom') {
+      for (const st of n.config.statements) {
+        if (st.targetType === 'variable') {
+          registerAutoVar(st.targetKey);
         }
       }
     }

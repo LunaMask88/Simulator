@@ -1,4 +1,5 @@
-import type { DistributionConfig } from './types';
+import { evaluateSafeFormula } from './expr.ts';
+import type { DistributionConfig, EmpiricalDataConfig } from './types.ts';
 
 /**
  * Deterministic 32-bit PRNG (Mulberry32) so simulation runs are reproducible by seed.
@@ -25,9 +26,32 @@ export class SeededRandom {
   }
 }
 
+export interface SampleContext {
+  formulaVars?: Record<string, number>;
+  empiricalCursorRef?: { index: number };
+}
+
+export function drawEmpiricalValue(
+  emp: EmpiricalDataConfig | undefined,
+  rng: SeededRandom,
+  cursorRef?: { index: number }
+): number {
+  const vals = emp?.values;
+  if (!vals || vals.length === 0) return 1;
+  if (emp.mode === 'sequence-loop') {
+    const idx = cursorRef ? cursorRef.index++ : 0;
+    const picked = vals[idx % vals.length];
+    return Number.isFinite(picked) ? picked : 1;
+  }
+  const idx = Math.floor(rng.next() * vals.length);
+  const picked = vals[Math.min(vals.length - 1, Math.max(0, idx))];
+  return Number.isFinite(picked) ? picked : 1;
+}
+
 export function sampleDistribution(
   dist: DistributionConfig,
-  rng: SeededRandom
+  rng: SeededRandom,
+  context?: SampleContext
 ): number {
   switch (dist.type) {
     case 'constant': {
@@ -50,7 +74,8 @@ export function sampleDistribution(
 
     case 'normal': {
       const mean = Number.isFinite(dist.mean) ? Number(dist.mean) : 1;
-      const stdDev = Number.isFinite(dist.stdDev) && (dist.stdDev ?? 0) >= 0 ? Number(dist.stdDev) : 0.2;
+      const stdDev =
+        Number.isFinite(dist.stdDev) && (dist.stdDev ?? 0) >= 0 ? Number(dist.stdDev) : 0.2;
       const u1 = rng.nextOpen();
       const u2 = rng.next();
       const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
@@ -69,6 +94,24 @@ export function sampleDistribution(
         return a + Math.sqrt(u * (b - a) * (c - a));
       }
       return b - Math.sqrt((1 - u) * (b - a) * (b - c));
+    }
+
+    case 'formula': {
+      const expr = dist.formula?.trim();
+      if (!expr) return 1;
+      try {
+        const val = evaluateSafeFormula(expr, context?.formulaVars ?? {}, {
+          allowUnknownAttr: true,
+          rng,
+        });
+        return Math.max(0, val);
+      } catch {
+        return 1;
+      }
+    }
+
+    case 'empirical': {
+      return Math.max(0, drawEmpiricalValue(dist.empirical, rng, context?.empiricalCursorRef));
     }
 
     default:
@@ -92,6 +135,16 @@ export function formatDistributionShort(dist: DistributionConfig): string {
       return `Norm(${fmt(dist.mean, 3)}, ${fmt(dist.stdDev, 0.5)})`;
     case 'triangular':
       return `Tria(${fmt(dist.min, 1)}, ${fmt(dist.mode, 2)}, ${fmt(dist.max, 4)})`;
+    case 'formula': {
+      const raw = (dist.formula || '1').trim();
+      const short = raw.length > 16 ? `${raw.slice(0, 15)}…` : raw;
+      return `Fn(${short})`;
+    }
+    case 'empirical': {
+      const cnt = dist.empirical?.values?.length ?? 0;
+      const tag = dist.empirical?.mode === 'sequence-loop' ? '回放' : '抽样';
+      return `实测(${cnt}点·${tag})`;
+    }
     default:
       return 'Const(1)';
   }

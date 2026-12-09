@@ -1,5 +1,6 @@
 import { evaluateSafeFormula } from './expr.ts';
 import type {
+  ChartAxisFormat,
   GlobalVariableDef,
   LiveMetricSeries,
   TimeSeriesPoint,
@@ -170,4 +171,72 @@ export function formatMetricReadout(val: number, unit?: string): string {
       ? val.toFixed(1)
       : val.toFixed(2);
   return unit ? `${numStr}${unit}` : numStr;
+}
+
+export function formatChartAxisValue(
+  val: number,
+  format: ChartAxisFormat = 'auto',
+  options?: {
+    unit?: string;
+    timeUnit?: TimeUnit;
+    maxAxisVal?: number;
+  }
+): string {
+  if (!Number.isFinite(val)) return '0';
+  const customUnit = options?.unit?.trim() ?? '';
+
+  switch (format) {
+    case 'integer': {
+      const s = String(Math.round(val));
+      return customUnit ? `${s}${customUnit}` : s;
+    }
+    case 'decimal1': {
+      const s = val.toFixed(1);
+      return customUnit ? `${s}${customUnit}` : s;
+    }
+    case 'decimal2': {
+      const s = val.toFixed(2);
+      return customUnit ? `${s}${customUnit}` : s;
+    }
+    case 'percent': {
+      const pct =
+        options?.maxAxisVal && options.maxAxisVal > 0 && options.maxAxisVal <= 1.05
+          ? val * 100
+          : val;
+      return `${Math.abs(pct) >= 10 || Number.isInteger(pct) ? pct.toFixed(0) : pct.toFixed(1)}%`;
+    }
+    case 'currency': {
+      const abs = Math.abs(val);
+      const s = abs >= 1000 ? val.toFixed(0) : val.toFixed(1);
+      return `${customUnit || '¥'}${s}`;
+    }
+    case 'clock': {
+      const tu = options?.timeUnit ?? 'min';
+      let totalMinutes = val;
+      if (tu === 'sec') totalMinutes = val / 60;
+      else if (tu === 'hr') totalMinutes = val * 60;
+      else if (tu === 'day') totalMinutes = val * 1440;
+
+      if (tu === 'day' && val >= 1) {
+        const d = Math.floor(val);
+        const h = Math.round((val - d) * 24);
+        return h > 0 ? `D${d} ${String(h).padStart(2, '0')}h` : `D${d}`;
+      }
+      const totalMins = Math.max(0, Math.round(totalMinutes));
+      const hh = Math.floor(totalMins / 60);
+      const mm = totalMins % 60;
+      return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
+    case 'auto':
+    default: {
+      const abs = Math.abs(val);
+      const s =
+        abs >= 100
+          ? String(Math.round(val))
+          : Number.isInteger(val)
+          ? String(val)
+          : val.toFixed(1);
+      return customUnit ? `${s}${customUnit}` : s;
+    }
+  }
 }

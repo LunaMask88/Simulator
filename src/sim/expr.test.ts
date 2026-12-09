@@ -3,17 +3,21 @@ import { describe, it } from 'node:test';
 import { parseEmpiricalText, summarizeDataFileForAI } from './dataImport.ts';
 import { DiscreteEventEngine, validateModel } from './engine.ts';
 import { evaluateSafeFormula, extractReferencedIdentifiers, validateSafeFormula } from './expr.ts';
-import { evaluateMetricAtPoint } from './liveMetrics.ts';
+import { buildModelHtmlDocument } from './exportHtml.ts';
+import { evaluateMetricAtPoint, formatChartAxisValue } from './liveMetrics.ts';
 import {
   normalizeGeneratedModel,
   normalizeModifiedModelPreservingLayout,
 } from './modelLayout.ts';
 import {
+  applyCandidateToModel,
   buildDefaultOptimizationConfig,
+  getVariableDomainValues,
+  isDecisionVarInteger,
   listAvailableVariables,
   runOptimizationSync,
 } from './optimizer.ts';
-import { SeededRandom } from './prng.ts';
+import { sampleDistribution, SeededRandom } from './prng.ts';
 import type { LiveMetricSeries, SimModel } from './types.ts';
 
 describe('Safe Formula Expression Evaluator (expr.ts)', () => {
@@ -567,5 +571,483 @@ describe('AI Generated Model Normalizer & Auto-Layout (modelLayout.ts)', () => {
     assert.equal(modified.nodes[0].y, 100);
   });
 });
+
+describe('Parameter NumberType (integer vs decimal) across Engine, Distributions & Optimizer', () => {
+  it('enforces integer sampling in sampleDistribution when numberType === "integer"', () => {
+    const rngInt = new SeededRandom(42);
+    for (let i = 0; i < 20; i++) {
+      const val = sampleDistribution(
+        { type: 'uniform', min: 1.2, max: 5.8, numberType: 'integer' },
+        rngInt
+      );
+      assert.equal(Number.isInteger(val), true, `Expected integer, got ${val}`);
+      assert.ok(val >= 1 && val <= 6);
+    }
+
+    const rngDec = new SeededRandom(42);
+    const decValues = Array.from({ length: 10 }, () =>
+      sampleDistribution({ type: 'uniform', min: 1.2, max: 5.8, numberType: 'decimal' }, rngDec)
+    );
+    assert.ok(
+      decValues.some((v) => !Number.isInteger(v)),
+      'Expected decimal samples to retain fractional part'
+    );
+  });
+
+  it('rounds global variables, input attributes, assign rules, and custom statements marked as integer', () => {
+    const model: SimModel = {
+      id: 'int-dec-engine',
+      name: '整数与小数属性验证',
+      description: '验证各模块 integer / decimal 数值属性',
+      settings: { horizon: 20, timeUnit: 'min', seed: 7, maxEvents: 5000 },
+      resources: [{ id: 'r1', name: '窗口', capacity: 1, costPerHour: 30, color: '#2563EB' }],
+      variables: [
+        {
+          id: 'gv-int',
+          name: 'intCounter',
+          label: '整数计数器',
+          initialValue: 2.7,
+          unit: '件',
+          kind: 'accumulator',
+          numberType: 'integer',
+        },
+        {
+          id: 'gv-dec',
+          name: 'decRatio',
+          label: '小数系数',
+          initialValue: 1.35,
+          unit: '',
+          kind: 'parameter',
+          numberType: 'decimal',
+        },
+      ],
+      nodes: [
+        {
+          id: 'in1',
+          type: 'input',
+          name: '到达',
+          x: 60,
+          y: 120,
+          config: {
+            entityType: '工单',
+            entityColor: '#2563EB',
+            arrivalDist: { type: 'constant', value: 4 },
+            batchSize: 1,
+            maxArrivals: 3,
+            firstCreation: 0,
+            initialAttributes: [
+              { id: 'a1', key: 'lots', valueType: 'number', value: 3.6, numberType: 'integer' },
+              {
+                id: 'a2',
+                key: 'weight',
+                valueType: 'formula',
+                expression: '1.25 + decRatio',
+                numberType: 'decimal',
+              },
+            ],
+          },
+        },
+        {
+          id: 'as1',
+          type: 'assign',
+          name: '属性赋值',
+          x: 240,
+          y: 120,
+          config: {
+            assignments: [
+              {
+                id: 'asg1',
+                target: 'attribute',
+                key: 'lots',
+                operator: 'add',
+                valueType: 'number',
+                value: 1.4,
+                numberType: 'integer',
+              },
+              {
+                id: 'asg2',
+                target: 'attribute',
+                key: 'score',
+                operator: 'formula',
+                valueType: 'number',
+                value: 0,
+                expression: 'attr.lots * decRatio',
+                numberType: 'integer',
+              },
+            ],
+          },
+        },
+        {
+          id: 'c1',
+          type: 'custom',
+          name: '自定义函数',
+          x: 420,
+          y: 120,
+          config: {
+            functionName: 'tally',
+            description: '',
+            delayExpression: '',
+            statements: [
+              {
+                id: 'st1',
+                targetType: 'variable',
+                targetKey: 'intCounter',
+                expression: 'intCounter + 1.49',
+                numberType: 'integer',
+              },
+              {
+                id: 'st2',
+                targetType: 'attribute',
+                targetKey: 'finalScore',
+                expression: 'attr.score + 0.5',
+                numberType: 'decimal',
+              },
+            ],
+          },
+        },
+        { id: 'out1', type: 'output', name: '离开', x: 600, y: 120, config: { recordStats: true } },
+      ],
+      edges: [
+        { id: 'e1', sourceId: 'in1', sourcePort: 'out', targetId: 'as1' },
+        { id: 'e2', sourceId: 'as1', sourcePort: 'out', targetId: 'c1' },
+        { id: 'e3', sourceId: 'c1', sourcePort: 'out', targetId: 'out1' },
+      ],
+    };
+
+    const snap = new DiscreteEventEngine(model).runToEnd();
+    assert.equal(snap.disposedCount, 3);
+    // initial 2.7 -> rounded to 3, then 3 times +1.49 -> round(4.49)=4, round(5.49)=5, round(6.49)=6
+    assert.equal(snap.variables.intCounter, 6);
+    assert.equal(snap.variables.decRatio, 1.35);
+
+    const normalized = normalizeGeneratedModel(model);
+    assert.equal(normalized.variables?.[0]?.numberType, 'integer');
+    assert.equal(normalized.variables?.[1]?.numberType, 'decimal');
+  });
+
+  it('respects numberType integer vs decimal in Optimizer domain values and candidate application', () => {
+    const model: SimModel = {
+      id: 'opt-int-dec',
+      name: '优化器整数小数参数',
+      description: '测试优化器决策变量数值属性',
+      settings: { horizon: 40, timeUnit: 'min', seed: 1, maxEvents: 5000 },
+      resources: [{ id: 'r1', name: '柜台', capacity: 2, costPerHour: 50, color: '#2563EB' }],
+      variables: [
+        {
+          id: 'gv-batch',
+          name: 'packUnits',
+          label: '包装件数',
+          initialValue: 3,
+          unit: '件',
+          kind: 'parameter',
+          numberType: 'integer',
+        },
+        {
+          id: 'gv-price',
+          name: 'unitPrice',
+          label: '单件售价',
+          initialValue: 12.5,
+          unit: '¥',
+          kind: 'parameter',
+          numberType: 'decimal',
+        },
+      ],
+      nodes: [
+        {
+          id: 'in1',
+          type: 'input',
+          name: '到达',
+          x: 60,
+          y: 120,
+          config: {
+            entityType: '订单',
+            entityColor: '#2563EB',
+            arrivalDist: { type: 'constant', value: 4 },
+            batchSize: 1,
+            maxArrivals: 8,
+            firstCreation: 0,
+            initialAttributes: [],
+          },
+        },
+        {
+          id: 'p1',
+          type: 'process',
+          name: '处理',
+          x: 260,
+          y: 120,
+          config: {
+            action: 'seize-delay-release',
+            resources: [{ resourceId: 'r1', quantity: 1 }],
+            queueDiscipline: 'fifo',
+            priorityAttribute: 'priority',
+            delaySource: 'distribution',
+            delayDist: { type: 'constant', value: 3 },
+            delayAttribute: '',
+          },
+        },
+        { id: 'out1', type: 'output', name: '离开', x: 460, y: 120, config: { recordStats: true } },
+      ],
+      edges: [
+        { id: 'e1', sourceId: 'in1', sourcePort: 'out', targetId: 'p1' },
+        { id: 'e2', sourceId: 'p1', sourcePort: 'out', targetId: 'out1' },
+      ],
+    };
+
+    const available = listAvailableVariables(model);
+    const intOpt = available.find((o) => o.targetId === 'gv-batch');
+    const decOpt = available.find((o) => o.targetId === 'gv-price');
+    const capOpt = available.find((o) => o.kind === 'resource_capacity');
+
+    assert.equal(intOpt?.numberType, 'integer');
+    assert.equal(decOpt?.numberType, 'decimal');
+    assert.equal(capOpt?.integerLocked, true);
+    assert.equal(isDecisionVarInteger(intOpt!), true);
+    assert.equal(isDecisionVarInteger(decOpt!), false);
+
+    const intDomain = getVariableDomainValues({
+      id: 'd1',
+      label: '包装件数',
+      kind: 'global_variable',
+      targetId: 'gv-batch',
+      currentValue: 3,
+      unit: '件',
+      min: 1.4,
+      max: 4.6,
+      step: 0.7,
+      enabled: true,
+      numberType: 'integer',
+    });
+    assert.ok(intDomain.every((x) => Number.isInteger(x)));
+
+    const decDomain = getVariableDomainValues({
+      id: 'd2',
+      label: '单件售价',
+      kind: 'global_variable',
+      targetId: 'gv-price',
+      currentValue: 12.5,
+      unit: '¥',
+      min: 10.5,
+      max: 12.0,
+      step: 0.5,
+      enabled: true,
+      numberType: 'decimal',
+    });
+    assert.deepEqual(decDomain, [10.5, 11, 11.5, 12]);
+
+    const applied = applyCandidateToModel(
+      model,
+      [
+        {
+          id: 'd1',
+          label: '包装件数',
+          kind: 'global_variable',
+          targetId: 'gv-batch',
+          currentValue: 3,
+          unit: '件',
+          min: 1,
+          max: 5,
+          step: 1,
+          enabled: true,
+          numberType: 'integer',
+        },
+      ],
+      { d1: 4.8 }
+    );
+    assert.equal(applied.variables?.find((v) => v.id === 'gv-batch')?.initialValue, 5);
+  });
+});
+
+describe('Empirical Data Across Modules, Entity Records, Axis Formats & HTML Export', () => {
+  it('supports empirical trace data in Input attributes, Assign, Batch, Variable, Custom statements/delay and captures EntityRecords', () => {
+    const model: SimModel = {
+      id: 'all-empirical-entity-records',
+      name: '全模块实测导入与实体输出验证',
+      description: '验证 Input/Assign/Variable/Custom 实测导入与逐实体明细表',
+      settings: { horizon: 30, timeUnit: 'min', seed: 15, maxEvents: 5000 },
+      resources: [
+        { id: 'r1', name: '工作站', capacity: 1, costPerHour: 60, color: '#2563EB' },
+      ],
+      variables: [
+        {
+          id: 'v-score',
+          name: 'scoreAcc',
+          label: '累计得分',
+          initialValue: 0,
+          unit: '分',
+          kind: 'accumulator',
+          numberType: 'decimal',
+        },
+      ],
+      nodes: [
+        {
+          id: 'in1',
+          type: 'input',
+          name: '实测订单到达',
+          x: 40,
+          y: 120,
+          config: {
+            entityType: '订单',
+            entityColor: '#2563EB',
+            arrivalDist: {
+              type: 'empirical',
+              empirical: { mode: 'sequence-loop', values: [3, 5] },
+            },
+            batchSize: 1,
+            maxArrivals: 4,
+            firstCreation: 0,
+            initialAttributes: [
+              {
+                id: 'ia1',
+                key: 'priority',
+                valueType: 'empirical',
+                value: 1,
+                numberType: 'integer',
+                empirical: { mode: 'sequence-loop', values: [10, 20, 30, 40] },
+              },
+            ],
+          },
+        },
+        {
+          id: 'as1',
+          type: 'assign',
+          name: '实测属性赋值',
+          x: 240,
+          y: 120,
+          config: {
+            assignments: [
+              {
+                id: 'ar1',
+                target: 'attribute',
+                key: 'grade',
+                operator: 'empirical',
+                valueType: 'number',
+                value: 0,
+                empirical: { mode: 'sequence-loop', values: [1.5, 2.5] },
+              },
+            ],
+          },
+        },
+        {
+          id: 'p1',
+          type: 'process',
+          name: '工站加工',
+          x: 440,
+          y: 120,
+          config: {
+            action: 'seize-delay-release',
+            resources: [{ resourceId: 'r1', quantity: 1 }],
+            queueDiscipline: 'fifo',
+            priorityAttribute: 'priority',
+            delaySource: 'distribution',
+            delayDist: { type: 'constant', value: 2 },
+            delayAttribute: '',
+          },
+        },
+        {
+          id: 'v1',
+          type: 'variable',
+          name: '实测变量累加',
+          x: 640,
+          y: 120,
+          config: {
+            rules: [
+              {
+                id: 'vr1',
+                variableName: 'scoreAcc',
+                operator: 'empirical',
+                value: 0,
+                empirical: { mode: 'sequence-loop', values: [5, 10] },
+              },
+            ],
+          },
+        },
+        {
+          id: 'c1',
+          type: 'custom',
+          name: '实测函数与延时',
+          x: 840,
+          y: 120,
+          config: {
+            functionName: 'empCustom',
+            description: '语句和延时均用实测序列',
+            statements: [
+              {
+                id: 'cs1',
+                targetType: 'attribute',
+                targetKey: 'customVal',
+                mode: 'empirical',
+                expression: '',
+                empirical: { mode: 'sequence-loop', values: [100, 200] },
+              },
+            ],
+            delayMode: 'empirical',
+            delayExpression: '',
+            delayEmpirical: { mode: 'sequence-loop', values: [1, 2] },
+          },
+        },
+        {
+          id: 'out1',
+          type: 'output',
+          name: '交付出口',
+          x: 1040,
+          y: 120,
+          config: { recordStats: true },
+        },
+      ],
+      edges: [
+        { id: 'e1', sourceId: 'in1', sourcePort: 'out', targetId: 'as1' },
+        { id: 'e2', sourceId: 'as1', sourcePort: 'out', targetId: 'p1' },
+        { id: 'e3', sourceId: 'p1', sourcePort: 'out', targetId: 'v1' },
+        { id: 'e4', sourceId: 'v1', sourcePort: 'out', targetId: 'c1' },
+        { id: 'e5', sourceId: 'c1', sourcePort: 'out', targetId: 'out1' },
+      ],
+    };
+
+    const issues = validateModel(model).filter((i) => i.severity === 'error');
+    assert.equal(issues.length, 0, `Expected 0 errors, got: ${JSON.stringify(issues)}`);
+
+    const snap = new DiscreteEventEngine(model).runToEnd();
+    assert.equal(snap.disposedCount, 4);
+    assert.equal(snap.variables.scoreAcc, 10);
+    assert.equal(snap.entityRecords.length, 4);
+
+    const first = snap.entityRecords[0];
+    assert.equal(first.status, 'disposed');
+    assert.equal(first.attributes.priority, 10);
+    assert.equal(first.attributes.grade, 1.5);
+    assert.equal(first.attributes.customVal, 100);
+    assert.equal(first.outputNodeName, '交付出口');
+    assert.ok(first.serviceTime >= 3);
+
+    const second = snap.entityRecords[1];
+    assert.equal(second.attributes.priority, 20);
+    assert.equal(second.attributes.grade, 2.5);
+    assert.equal(second.attributes.customVal, 200);
+
+    const skippedSnap = new DiscreteEventEngine(model, { skipEntityRecords: true }).runToEnd();
+    assert.equal(skippedSnap.entityRecords.length, 0);
+    assert.equal(skippedSnap.disposedCount, 4);
+
+    const html = buildModelHtmlDocument(model, snap);
+    assert.ok(html.includes('<!DOCTYPE html>'));
+    assert.ok(html.includes(model.name));
+    assert.ok(html.includes('交付出口'));
+    assert.ok(html.includes('flowsim-archive-json'));
+  });
+
+  it('formats chart X/Y axis values across integer, decimal, percent, currency, and clock formats', () => {
+    assert.equal(formatChartAxisValue(12.6, 'integer', { unit: '件' }), '13件');
+    assert.equal(formatChartAxisValue(3.456, 'decimal1'), '3.5');
+    assert.equal(formatChartAxisValue(3.456, 'decimal2', { unit: 's' }), '3.46s');
+    assert.equal(
+      formatChartAxisValue(0.75, 'percent', { maxAxisVal: 1 }),
+      '75%'
+    );
+    assert.equal(formatChartAxisValue(120, 'currency'), '¥120.0');
+    assert.equal(formatChartAxisValue(90, 'clock', { timeUnit: 'min' }), '01:30');
+    assert.equal(formatChartAxisValue(1.5, 'clock', { timeUnit: 'day' }), 'D1 12h');
+  });
+});
+
 
 

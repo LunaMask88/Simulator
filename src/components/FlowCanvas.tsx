@@ -19,10 +19,12 @@ import {
 } from 'lucide-react';
 import {
   evaluateMetricAtPoint,
-  formatMetricReadout,
+  formatChartAxisValue,
 } from '../sim/liveMetrics';
 import { formatDistributionShort } from '../sim/prng';
 import type {
+  ChartAxisFormat,
+  ChartDisplayOptions,
   EdgePort,
   GlobalVariableDef,
   LiveMetricSeries,
@@ -37,6 +39,16 @@ import type {
 
 export const NODE_WIDTH = 196;
 export const NODE_HEIGHT = 104;
+
+const PINNED_AXIS_FORMAT_OPTIONS: { value: ChartAxisFormat; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'integer', label: '整数' },
+  { value: 'decimal1', label: '1位小数' },
+  { value: 'decimal2', label: '2位小数' },
+  { value: 'percent', label: '百分比 %' },
+  { value: 'currency', label: '金额 ¥' },
+  { value: 'clock', label: '时钟' },
+];
 
 interface FlowCanvasProps {
   modelId: string;
@@ -61,6 +73,7 @@ interface FlowCanvasProps {
     attachedNodeId?: string;
   }) => void;
   onMovePinnedChart?: (chartId: string, x: number, y: number) => void;
+  onUpdatePinnedChart?: (chart: PinnedCanvasChart) => void;
   onDeletePinnedChart?: (chartId: string) => void;
 }
 
@@ -341,6 +354,7 @@ export function FlowCanvas({
   onDropNewNode,
   onDropLiveChart,
   onMovePinnedChart,
+  onUpdatePinnedChart,
   onDeletePinnedChart,
 }: FlowCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -363,6 +377,15 @@ export function FlowCanvas({
     origY: number;
   } | null>(null);
 
+  const [resizingChart, setResizingChart] = useState<{
+    chartId: string;
+    startClientX: number;
+    startClientY: number;
+    origW: number;
+    origH: number;
+  } | null>(null);
+
+  const [editingChartId, setEditingChartId] = useState<string | null>(null);
   const [dragOverNodeId, setDragOverNodeId] = useState<string | null>(null);
 
   const [panning, setPanning] = useState<{
@@ -446,6 +469,7 @@ export function FlowCanvas({
       }
       onSelectNode(null);
       onSelectEdge(null);
+      setEditingChartId(null);
       setPanning({
         startClientX: e.clientX,
         startClientY: e.clientY,
@@ -462,6 +486,25 @@ export function FlowCanvas({
       const snappedX = Math.round((draggingNode.origX + dx) / 10) * 10;
       const snappedY = Math.round((draggingNode.origY + dy) / 10) * 10;
       onMoveNode(draggingNode.nodeId, snappedX, snappedY);
+      return;
+    }
+
+    if (resizingChart && onUpdatePinnedChart) {
+      const dx = (e.clientX - resizingChart.startClientX) / zoom;
+      const dy = (e.clientY - resizingChart.startClientY) / zoom;
+      const nextW = Math.min(560, Math.max(196, Math.round((resizingChart.origW + dx) / 4) * 4));
+      const nextH = Math.min(380, Math.max(118, Math.round((resizingChart.origH + dy) / 4) * 4));
+      const target = pinnedCharts.find((c) => c.id === resizingChart.chartId);
+      if (target) {
+        onUpdatePinnedChart({
+          ...target,
+          display: {
+            ...(target.display ?? {}),
+            width: nextW,
+            height: nextH,
+          },
+        });
+      }
       return;
     }
 
@@ -493,6 +536,7 @@ export function FlowCanvas({
   const handlePointerUp = () => {
     setDraggingNode(null);
     setDraggingChart(null);
+    setResizingChart(null);
     setPanning(null);
   };
 
@@ -1015,12 +1059,13 @@ export function FlowCanvas({
             if (!chart.attachedNodeId) return null;
             const host = nodeMap.get(chart.attachedNodeId);
             if (!host) return null;
+            const cardW = chart.display?.width ?? 256;
             return (
               <line
                 key={`chart-link-${chart.id}`}
                 x1={host.x + NODE_WIDTH / 2}
                 y1={host.y + NODE_HEIGHT}
-                x2={chart.x + 112}
+                x2={chart.x + cardW / 2}
                 y2={chart.y}
                 stroke={chart.metric.color || '#0284C7'}
                 strokeWidth={1.5}
@@ -1312,10 +1357,29 @@ export function FlowCanvas({
 
         {/* Pinned Live Monitor Charts on Canvas */}
         {pinnedCharts.map((chart) => {
+          const disp: ChartDisplayOptions = chart.display ?? {};
+          const cardW = Math.min(560, Math.max(196, disp.width ?? 256));
+          const cardH = Math.min(380, Math.max(118, disp.height ?? 144));
+          const xFmt = disp.xAxisFormat ?? 'auto';
+          const yFmt = disp.yAxisFormat ?? 'auto';
+          const yUnitLabel = disp.yUnit?.trim() ?? chart.metric.unit ?? '';
+          const xUnitLabel = disp.xUnit?.trim() || timeUnit;
+
           const ts = snapshot.timeSeries;
           const vals = ts.map((pt) => evaluateMetricAtPoint(chart.metric, pt));
-          const minV = vals.length > 0 ? Math.min(0, ...vals) : 0;
-          const maxV = vals.length > 0 ? Math.max(1, ...vals) : 1;
+          const autoMin = vals.length > 0 ? Math.min(0, ...vals) : 0;
+          const autoMax = vals.length > 0 ? Math.max(1, ...vals) : 1;
+          const minV =
+            disp.yMin !== null && disp.yMin !== undefined && Number.isFinite(disp.yMin)
+              ? Number(disp.yMin)
+              : autoMin;
+          const maxV =
+            disp.yMax !== null &&
+            disp.yMax !== undefined &&
+            Number.isFinite(disp.yMax) &&
+            Number(disp.yMax) > minV
+              ? Number(disp.yMax)
+              : Math.max(minV + 1, autoMax);
           const span = Math.max(1e-6, maxV - minV);
           const latestVal = vals.length > 0 ? vals[vals.length - 1] : 0;
           const hostNode = chart.attachedNodeId
@@ -1325,27 +1389,55 @@ export function FlowCanvas({
             snapshot.isComplete || snapshot.clock >= snapshot.horizon * 0.85
               ? Math.max(1, snapshot.horizon)
               : Math.max(1, snapshot.clock, ts[ts.length - 1]?.time ?? 1);
-          const svgW = 200;
-          const svgH = 54;
+
+          const svgW = Math.max(168, cardW - 20);
+          const headerAndFootH = hostNode ? 62 : 46;
+          const svgH = Math.max(58, cardH - headerAndFootH);
+          const padL = 38;
+          const padR = 6;
+          const padT = 6;
+          const padB = 15;
+          const innerW = Math.max(40, svgW - padL - padR);
+          const innerH = Math.max(24, svgH - padT - padB);
+
           const pathD =
             ts.length > 1
               ? ts
                   .map((pt, idx) => {
-                    const px = 4 + (pt.time / maxT) * (svgW - 8);
-                    const py =
-                      svgH - 4 - ((vals[idx] - minV) / span) * (svgH - 10);
+                    const px = padL + (pt.time / maxT) * innerW;
+                    const clamped = Math.min(maxV, Math.max(minV, vals[idx]));
+                    const py = padT + innerH - ((clamped - minV) / span) * innerH;
                     return `${idx === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`;
                   })
                   .join(' ')
               : '';
 
+          const isEditing = editingChartId === chart.id;
+
+          const patchDisplay = (patch: Partial<ChartDisplayOptions>) => {
+            if (!onUpdatePinnedChart) return;
+            onUpdatePinnedChart({
+              ...chart,
+              display: {
+                ...(chart.display ?? {}),
+                ...patch,
+              },
+            });
+          };
+
           return (
             <div
               key={chart.id}
               data-testid={`pinned-chart-${chart.id}`}
-              style={{ left: chart.x, top: chart.y, width: 224 }}
+              style={{ left: chart.x, top: chart.y, width: cardW, height: cardH }}
               onPointerDown={(e) => {
-                if ((e.target as HTMLElement).closest('button')) return;
+                if (
+                  (e.target as HTMLElement).closest(
+                    'button, input, select, [data-chart-popover="true"], [data-chart-resize="true"]'
+                  )
+                ) {
+                  return;
+                }
                 e.stopPropagation();
                 setDraggingChart({
                   chartId: chart.id,
@@ -1355,9 +1447,9 @@ export function FlowCanvas({
                   origY: chart.y,
                 });
               }}
-              className="pointer-events-auto absolute rounded-lg bg-white/95 backdrop-blur-xs border border-slate-200 shadow-md z-20 cursor-grab active:cursor-grabbing"
+              className="pointer-events-auto absolute rounded-lg bg-white/95 backdrop-blur-xs border border-slate-200 shadow-md z-20 cursor-grab active:cursor-grabbing flex flex-col"
             >
-              <div className="px-2.5 py-1.5 border-b border-slate-100 bg-slate-50/90 rounded-t-[7px] flex items-center justify-between gap-1.5">
+              <div className="px-2.5 py-1.5 border-b border-slate-100 bg-slate-50/90 rounded-t-[7px] flex items-center justify-between gap-1.5 shrink-0">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <Activity
                     className="w-3.5 h-3.5 shrink-0"
@@ -1369,8 +1461,30 @@ export function FlowCanvas({
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="text-[11px] font-mono font-bold text-slate-900">
-                    {formatMetricReadout(latestVal, chart.metric.unit)}
+                    {formatChartAxisValue(latestVal, yFmt, {
+                      unit: yUnitLabel,
+                      timeUnit,
+                      maxAxisVal: maxV,
+                    })}
                   </span>
+                  {onUpdatePinnedChart && (
+                    <button
+                      type="button"
+                      aria-label={`设置 ${chart.title} 坐标轴与大小`}
+                      title="设置坐标轴格式与图表大小"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingChartId((cur) => (cur === chart.id ? null : chart.id));
+                      }}
+                      className={`p-0.5 rounded cursor-pointer ${
+                        isEditing
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-400 hover:text-slate-700'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                    </button>
+                  )}
                   {onDeletePinnedChart && (
                     <button
                       type="button"
@@ -1387,25 +1501,72 @@ export function FlowCanvas({
                 </div>
               </div>
 
-              <div className="px-2.5 py-2 space-y-1">
+              <div className="px-2.5 py-1.5 flex-1 flex flex-col justify-between min-h-0">
                 {hostNode && (
-                  <div className="text-[10px] font-mono text-sky-700 truncate">
+                  <div className="text-[10px] font-mono text-sky-700 truncate shrink-0">
                     关联模块: {hostNode.name}
                   </div>
                 )}
                 <svg
                   viewBox={`0 0 ${svgW} ${svgH}`}
-                  className="w-full h-[54px] bg-slate-50/60 rounded border border-slate-100"
+                  style={{ height: svgH }}
+                  className="w-full bg-slate-50/60 rounded border border-slate-100"
                 >
-                  <line
-                    x1={4}
-                    y1={svgH / 2}
-                    x2={svgW - 4}
-                    y2={svgH / 2}
-                    stroke="#E2E8F0"
-                    strokeDasharray="3 3"
-                    strokeWidth={1}
-                  />
+                  {[0, 0.5, 1].map((frac) => {
+                    const y = padT + innerH * (1 - frac);
+                    const tickVal = minV + span * frac;
+                    return (
+                      <g key={frac}>
+                        <line
+                          x1={padL}
+                          y1={y}
+                          x2={svgW - padR}
+                          y2={y}
+                          stroke="#E2E8F0"
+                          strokeDasharray={frac === 0.5 ? '3 3' : undefined}
+                          strokeWidth={1}
+                        />
+                        <text
+                          x={padL - 4}
+                          y={y + 3}
+                          textAnchor="end"
+                          fontSize={8}
+                          fill="#64748B"
+                          className="font-mono"
+                        >
+                          {formatChartAxisValue(tickVal, yFmt, {
+                            unit: yUnitLabel,
+                            timeUnit,
+                            maxAxisVal: maxV,
+                          })}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {[0, 0.5, 1].map((frac) => {
+                    const x = padL + innerW * frac;
+                    return (
+                      <text
+                        key={frac}
+                        x={x}
+                        y={svgH - 3}
+                        textAnchor={
+                          frac === 0 ? 'start' : frac === 1 ? 'end' : 'middle'
+                        }
+                        fontSize={8}
+                        fill="#94A3B8"
+                        className="font-mono"
+                      >
+                        {formatChartAxisValue(maxT * frac, xFmt, {
+                          unit: xFmt === 'clock' ? undefined : xUnitLabel,
+                          timeUnit,
+                          maxAxisVal: maxT,
+                        })}
+                      </text>
+                    );
+                  })}
+
                   {pathD && (
                     <path
                       d={pathD}
@@ -1415,11 +1576,165 @@ export function FlowCanvas({
                     />
                   )}
                 </svg>
-                <div className="flex items-center justify-between text-[9px] font-mono text-slate-400">
-                  <span>min {formatMetricReadout(minV)}</span>
-                  <span>max {formatMetricReadout(maxV)}</span>
-                </div>
               </div>
+
+              {/* Corner Drag-Resize Grip */}
+              {onUpdatePinnedChart && (
+                <div
+                  data-chart-resize="true"
+                  title="拖拽调整此图表大小"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setResizingChart({
+                      chartId: chart.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origW: cardW,
+                      origH: cardH,
+                    });
+                  }}
+                  className="absolute bottom-0.5 right-0.5 w-3.5 h-3.5 cursor-nwse-resize flex items-end justify-end p-0.5 text-slate-400 hover:text-blue-600"
+                >
+                  <svg viewBox="0 0 10 10" className="w-2.5 h-2.5">
+                    <path
+                      d="M 2 9 L 9 2 M 6 9 L 9 6"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </div>
+              )}
+
+              {/* Inline Chart Axis & Size Popover */}
+              {isEditing && (
+                <div
+                  data-chart-popover="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="absolute top-8 right-0 z-40 w-[256px] bg-white border border-slate-200 rounded-lg shadow-xl p-2.5 space-y-2 cursor-default"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-1">
+                    <span className="text-[11px] font-semibold text-slate-900">
+                      图表格式与尺寸
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingChartId(null)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        ['小', 224, 128],
+                        ['中', 280, 160],
+                        ['大', 360, 212],
+                      ] as [string, number, number][]
+                    ).map(([lbl, pw, ph]) => (
+                      <button
+                        key={lbl}
+                        type="button"
+                        onClick={() => patchDisplay({ width: pw, height: ph })}
+                        className="flex-1 py-0.5 text-[10px] border border-slate-200 rounded bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-700 cursor-pointer"
+                      >
+                        {lbl} ({pw}×{ph})
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <div>
+                      <label className="block text-[10px] text-slate-500">宽 (px)</label>
+                      <input
+                        type="number"
+                        min={196}
+                        max={560}
+                        value={cardW}
+                        onChange={(e) =>
+                          patchDisplay({
+                            width: Math.min(560, Math.max(196, Number(e.target.value) || 256)),
+                          })
+                        }
+                        className="w-full h-6 px-1.5 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500">高 (px)</label>
+                      <input
+                        type="number"
+                        min={118}
+                        max={380}
+                        value={cardH}
+                        onChange={(e) =>
+                          patchDisplay({
+                            height: Math.min(380, Math.max(118, Number(e.target.value) || 144)),
+                          })
+                        }
+                        className="w-full h-6 px-1.5 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500">X 轴格式</label>
+                      <select
+                        value={xFmt}
+                        onChange={(e) =>
+                          patchDisplay({ xAxisFormat: e.target.value as ChartAxisFormat })
+                        }
+                        className="w-full h-6 px-1 text-[11px] border border-slate-200 rounded bg-white"
+                      >
+                        {PINNED_AXIS_FORMAT_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500">Y 轴格式</label>
+                      <select
+                        value={yFmt}
+                        onChange={(e) =>
+                          patchDisplay({ yAxisFormat: e.target.value as ChartAxisFormat })
+                        }
+                        className="w-full h-6 px-1 text-[11px] border border-slate-200 rounded bg-white"
+                      >
+                        {PINNED_AXIS_FORMAT_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500">Y 轴单位</label>
+                      <input
+                        type="text"
+                        value={disp.yUnit ?? ''}
+                        onChange={(e) => patchDisplay({ yUnit: e.target.value })}
+                        placeholder={chart.metric.unit || '件'}
+                        className="w-full h-6 px-1.5 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500">Y 上限</label>
+                      <input
+                        type="number"
+                        value={disp.yMax ?? ''}
+                        onChange={(e) =>
+                          patchDisplay({
+                            yMax: e.target.value === '' ? null : Number(e.target.value),
+                          })
+                        }
+                        placeholder="自动"
+                        className="w-full h-6 px-1.5 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           );
         })}

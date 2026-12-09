@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Bookmark, Upload } from 'lucide-react';
 import { parseEmpiricalText } from '../sim/dataImport';
 import type { EmpiricalDataConfig, EmpiricalMode } from '../sim/types';
 
@@ -13,7 +13,35 @@ interface EmpiricalDataEditorProps {
   hint?: string;
 }
 
+interface SavedDatasetItem {
+  id: string;
+  name: string;
+  values: number[];
+  mode: EmpiricalMode;
+  unit?: string;
+}
+
 const DEFAULT_SAMPLE_TEXT = '2.4, 3.1, 1.8, 4.2, 2.9, 3.5, 2.2, 3.8';
+const RECENT_DATASETS_KEY = 'flowsim_recent_datasets_v1';
+
+function loadSavedDatasets(): SavedDatasetItem[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_DATASETS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedDatasets(items: SavedDatasetItem[]) {
+  try {
+    window.localStorage.setItem(RECENT_DATASETS_KEY, JSON.stringify(items.slice(0, 12)));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 export function EmpiricalDataEditor({
   idPrefix,
@@ -35,6 +63,21 @@ export function EmpiricalDataEditor({
   );
   const [selectedCol, setSelectedCol] = useState<number>(0);
   const [convertTs, setConvertTs] = useState<boolean>(false);
+  const [savedDatasets, setSavedDatasets] = useState<SavedDatasetItem[]>(() =>
+    typeof window !== 'undefined' ? loadSavedDatasets() : []
+  );
+  const [justSaved, setJustSaved] = useState(false);
+  const isFocusedRef = useRef(false);
+
+  // Keep rawText synced if parent switches nodes or updates values externally
+  const valueSignature = `${current.dataName ?? ''}:${current.values.slice(0, 8).join(',')}:${current.values.length}`;
+  useEffect(() => {
+    if (isFocusedRef.current) return;
+    if (current.values.length > 0) {
+      setRawText(current.values.join(', '));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [idPrefix, valueSignature]);
 
   const parsed = useMemo(
     () =>
@@ -44,6 +87,20 @@ export function EmpiricalDataEditor({
       }),
     [rawText, selectedCol, convertTs]
   );
+
+  const registerRecentDataset = (name: string, values: number[], mode: EmpiricalMode) => {
+    if (!name.trim() || values.length === 0) return;
+    const item: SavedDatasetItem = {
+      id: `ds-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      name: name.trim(),
+      values: values.slice(0, 2000),
+      mode,
+      unit: unit || current.sourceUnit,
+    };
+    const next = [item, ...savedDatasets.filter((d) => d.name !== item.name)].slice(0, 12);
+    setSavedDatasets(next);
+    persistSavedDatasets(next);
+  };
 
   const applyParsed = (
     nextText: string,
@@ -56,12 +113,21 @@ export function EmpiricalDataEditor({
       convertTimestampsToIntervals: asIntervals,
     });
     if (res.values.length > 0) {
-      onChange({
+      const colName = res.columns.find((c) => c.index === colIdx)?.name;
+      const finalName =
+        fileName && colName && res.columns.length > 1
+          ? `${fileName} (${colName})`
+          : fileName ?? current.dataName;
+      const nextCfg: EmpiricalDataConfig = {
         mode: current.mode,
         values: res.values.slice(0, 2000),
-        dataName: fileName ?? current.dataName,
+        dataName: finalName,
         sourceUnit: unit || current.sourceUnit,
-      });
+      };
+      onChange(nextCfg);
+      if (fileName) {
+        registerRecentDataset(finalName || fileName, nextCfg.values, nextCfg.mode);
+      }
     }
   };
 
@@ -81,6 +147,14 @@ export function EmpiricalDataEditor({
     };
     reader.readAsText(file);
     e.target.value = '';
+  };
+
+  const handleSaveAsPreset = () => {
+    if (current.values.length === 0) return;
+    const defaultLabel = current.dataName || `${label} (${current.values.length}条)`;
+    registerRecentDataset(defaultLabel, current.values, current.mode);
+    setJustSaved(true);
+    window.setTimeout(() => setJustSaved(false), 1500);
   };
 
   const histogramBars = useMemo(() => {
@@ -112,24 +186,35 @@ export function EmpiricalDataEditor({
   }, [current.values]);
 
   return (
-    <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50/70 space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-slate-700">
+    <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50/70 space-y-2">
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="text-[11px] font-medium text-slate-700 truncate">
           {label}
           {current.dataName ? (
-            <span className="ml-1.5 text-[10px] font-mono text-blue-600">
+            <span className="ml-1 text-[10px] font-mono text-blue-600">
               [{current.dataName}]
             </span>
           ) : null}
         </span>
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          className="h-6 px-2 text-[11px] font-medium text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded flex items-center gap-1 cursor-pointer shrink-0"
-        >
-          <Upload className="w-3 h-3" />
-          <span>导入 CSV/TXT</span>
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={handleSaveAsPreset}
+            title="保存到常用实测序列，供其他模块复用"
+            className="h-6 px-1.5 text-[10px] font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 cursor-pointer"
+          >
+            <Bookmark className="w-3 h-3 text-amber-500" />
+            <span>{justSaved ? '已存' : '复用库'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="h-6 px-2 text-[11px] font-medium text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded flex items-center gap-1 cursor-pointer"
+          >
+            <Upload className="w-3 h-3" />
+            <span>导入 CSV</span>
+          </button>
+        </div>
         <input
           ref={fileInputRef}
           type="file"
@@ -139,6 +224,38 @@ export function EmpiricalDataEditor({
           aria-label={`导入 ${label} 数据文件`}
         />
       </div>
+
+      {/* Reusable saved datasets dropdown */}
+      {savedDatasets.length > 0 && (
+        <div className="flex items-center gap-1.5">
+          <label htmlFor={`${idPrefix}-emp-saved`} className="text-[10px] text-slate-500 shrink-0">
+            复用已导入
+          </label>
+          <select
+            id={`${idPrefix}-emp-saved`}
+            value=""
+            onChange={(e) => {
+              const found = savedDatasets.find((d) => d.id === e.target.value);
+              if (!found) return;
+              setRawText(found.values.join(', '));
+              onChange({
+                mode: found.mode,
+                values: [...found.values],
+                dataName: found.name,
+                sourceUnit: unit || found.unit,
+              });
+            }}
+            className="flex-1 min-w-0 h-6 px-1.5 text-[10px] bg-white border border-slate-200 rounded text-slate-700"
+          >
+            <option value="">-- 选择历史导入数据集 ({savedDatasets.length}) --</option>
+            {savedDatasets.map((ds) => (
+              <option key={ds.id} value={ds.id}>
+                {ds.name} ({ds.values.length} 条)
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Mode toggle */}
       <div className="flex items-center gap-1.5">
@@ -191,6 +308,12 @@ export function EmpiricalDataEditor({
         aria-label={`${label} 实测数据输入`}
         rows={3}
         value={rawText}
+        onFocus={() => {
+          isFocusedRef.current = true;
+        }}
+        onBlur={() => {
+          isFocusedRef.current = false;
+        }}
         onChange={(e) => {
           const next = e.target.value;
           setRawText(next);

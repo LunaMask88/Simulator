@@ -26,8 +26,8 @@ const SYSTEM_INSTRUCTION = `你是一位资深离散事件系统仿真专家（�
     { "id": "res-1", "name": "资源中文名", "capacity": 2, "costPerHour": 80, "color": "#2563EB" }
   ],
   "variables": [
-    { "id": "gv-1", "name": "unitRevenue", "label": "单件营收", "initialValue": 35, "unit": "¥", "kind": "parameter" },
-    { "id": "gv-2", "name": "totalRevenue", "label": "累计营收", "initialValue": 0, "unit": "¥", "kind": "accumulator" }
+    { "id": "gv-1", "name": "unitRevenue", "label": "单件营收", "initialValue": 35, "unit": "¥", "kind": "parameter", "numberType": "decimal" },
+    { "id": "gv-2", "name": "totalRevenue", "label": "累计营收", "initialValue": 0, "unit": "¥", "kind": "accumulator", "numberType": "integer" }
   ],
   "nodes": [
     {
@@ -55,7 +55,7 @@ const SYSTEM_INSTRUCTION = `你是一位资深离散事件系统仿真专家（�
   ]
 }
 
-分布对象 (arrivalDist / delayDist) 格式：
+分布对象 (arrivalDist / delayDist) 格式（可选附加 "numberType": "integer" | "decimal" 约束输出整数或小数）：
 - { "type": "constant", "value": 5 }
 - { "type": "exponential", "mean": 2.5 }
 - { "type": "uniform", "min": 1.5, "max": 4.0 }
@@ -276,7 +276,8 @@ async function createApp() {
 1. 若用户只是提问、排查报错、分析瓶颈（没有要求改模型），设置 shouldModify: false，省略 modifiedModel，在 reply 给出精准诊断与建议。
 2. 若用户要求增删改节点、改参数、改时长单位（如改成 day）、添加变量/自定义函数/分流等，设置 shouldModify: true，在 modifiedModel 中输出完整可运行模型。
 3. 保留未被删除的现有节点 id、连线 id 和资源 id，以保持画布排版稳定；新增的节点请确保连线完整联通，且所有自定义公式中的全局变量都在 variables 中注册。
-4. 合法变量名仅使用英文字母与下划线，公式仅用 + - * / % ( ) 比较符逻辑符及 min/max/abs/round/clamp/if/sqrt/uniform/exponential/normal/triangular。`;
+4. 变量、初始属性、赋值规则、自定义语句及分布对象均支持可选字段 "numberType": "integer" | "decimal"（整数或小数）。
+5. 合法变量名仅使用英文字母与下划线，公式仅用 + - * / % ( ) 比较符逻辑符及 min/max/abs/round/clamp/if/sqrt/uniform/exponential/normal/triangular。`;
 
       const compactModel = JSON.stringify({
         name: rawModel.name,

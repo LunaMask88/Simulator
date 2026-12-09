@@ -9,11 +9,13 @@ import type {
   DecideNode,
   DisbatchNode,
   EdgePort,
+  EntityRecord,
   EntityTypeStats,
   HoldNode,
   InputNode,
   ModelValidationIssue,
   NodeRuntimeStats,
+  NumberType,
   OutputNode,
   PickupNode,
   ProcessNode,
@@ -29,6 +31,12 @@ import type {
   TraceEntry,
   VariableNode,
 } from './types.ts';
+
+function formatNumericByType(val: number, numberType?: NumberType): number {
+  if (!Number.isFinite(val)) return 0;
+  if (numberType === 'integer') return Math.round(val);
+  return Math.round(val * 10000) / 10000;
+}
 
 interface QueuedEntry {
   entityId: number;
@@ -209,6 +217,15 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
               message: `输入模块「${node.name}」属性(${ia.key})公式错误: ${err}`,
             });
           }
+        } else if (
+          ia.valueType === 'empirical' &&
+          (!ia.empirical || ia.empirical.values.length === 0)
+        ) {
+          issues.push({
+            severity: 'warning',
+            nodeId: node.id,
+            message: `输入模块「${node.name}」属性(${ia.key})尚未导入有效的实测数据。`,
+          });
         }
       }
     }
@@ -230,6 +247,15 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
               message: `赋值模块「${node.name}」(${ar.key})公式错误: ${err}`,
             });
           }
+        } else if (
+          ar.operator === 'empirical' &&
+          (!ar.empirical || ar.empirical.values.length === 0)
+        ) {
+          issues.push({
+            severity: 'warning',
+            nodeId: node.id,
+            message: `赋值模块「${node.name}」(${ar.key})尚未导入有效的实测数据。`,
+          });
         }
       }
     }
@@ -256,55 +282,100 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
         });
       }
     }
-    if (node.type === 'batch' && node.config.rule === 'formula') {
-      const err = validateSafeFormula(node.config.matchFormula || '', baseFormulaVars, {
-        allowUnknownAttr: true,
-      });
-      if (err) {
+    if (node.type === 'batch') {
+      if (node.config.rule === 'formula') {
+        const err = validateSafeFormula(node.config.matchFormula || '', baseFormulaVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `打包模块「${node.name}」分组公式错误: ${err}`,
+          });
+        }
+      } else if (
+        node.config.rule === 'empirical' &&
+        (!node.config.matchEmpirical || node.config.matchEmpirical.values.length === 0)
+      ) {
         issues.push({
-          severity: 'error',
+          severity: 'warning',
           nodeId: node.id,
-          message: `打包模块「${node.name}」分组公式错误: ${err}`,
+          message: `打包模块「${node.name}」尚未导入有效的实测分组数据。`,
         });
       }
     }
-    if (
-      node.type === 'disbatch' &&
-      node.config.mode === 'duplicate' &&
-      node.config.duplicateFormula?.trim()
-    ) {
-      const err = validateSafeFormula(node.config.duplicateFormula, baseFormulaVars, {
-        allowUnknownAttr: true,
-      });
-      if (err) {
+    if (node.type === 'disbatch' && node.config.mode === 'duplicate') {
+      const dMode =
+        node.config.duplicateMode ??
+        (node.config.duplicateFormula?.trim() ? 'formula' : 'count');
+      if (dMode === 'formula' && node.config.duplicateFormula?.trim()) {
+        const err = validateSafeFormula(node.config.duplicateFormula, baseFormulaVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `拆包模块「${node.name}」复制份数公式错误: ${err}`,
+          });
+        }
+      } else if (
+        dMode === 'empirical' &&
+        (!node.config.duplicateEmpirical || node.config.duplicateEmpirical.values.length === 0)
+      ) {
         issues.push({
-          severity: 'error',
+          severity: 'warning',
           nodeId: node.id,
-          message: `拆包模块「${node.name}」复制份数公式错误: ${err}`,
+          message: `拆包模块「${node.name}」尚未导入有效的复制份数实测数据。`,
         });
       }
     }
-    if (node.type === 'hold' && node.config.mode === 'formula') {
-      const err = validateSafeFormula(node.config.releaseFormula || '', baseFormulaVars, {
-        allowUnknownAttr: true,
-      });
-      if (err) {
+    if (node.type === 'hold') {
+      if (node.config.mode === 'formula') {
+        const err = validateSafeFormula(node.config.releaseFormula || '', baseFormulaVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `暂存模块「${node.name}」放行公式错误: ${err}`,
+          });
+        }
+      } else if (
+        node.config.mode === 'empirical' &&
+        (!node.config.releaseEmpirical || node.config.releaseEmpirical.values.length === 0)
+      ) {
         issues.push({
-          severity: 'error',
+          severity: 'warning',
           nodeId: node.id,
-          message: `暂存模块「${node.name}」放行公式错误: ${err}`,
+          message: `暂存模块「${node.name}」尚未导入有效的实测放行数据。`,
         });
       }
     }
-    if (node.type === 'pickup' && node.config.dwellFormula?.trim()) {
-      const err = validateSafeFormula(node.config.dwellFormula, baseFormulaVars, {
-        allowUnknownAttr: true,
-      });
-      if (err) {
+    if (node.type === 'pickup') {
+      const pMode =
+        node.config.dwellMode ?? (node.config.dwellFormula?.trim() ? 'formula' : 'fixed');
+      if (pMode === 'formula' && node.config.dwellFormula?.trim()) {
+        const err = validateSafeFormula(node.config.dwellFormula, baseFormulaVars, {
+          allowUnknownAttr: true,
+        });
+        if (err) {
+          issues.push({
+            severity: 'error',
+            nodeId: node.id,
+            message: `拾取模块「${node.name}」停靠耗时公式错误: ${err}`,
+          });
+        }
+      } else if (
+        pMode === 'empirical' &&
+        (!node.config.dwellEmpirical || node.config.dwellEmpirical.values.length === 0)
+      ) {
         issues.push({
-          severity: 'error',
+          severity: 'warning',
           nodeId: node.id,
-          message: `拾取模块「${node.name}」停靠耗时公式错误: ${err}`,
+          message: `拾取模块「${node.name}」尚未导入有效的停靠耗时实测数据。`,
         });
       }
     }
@@ -328,6 +399,15 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
               message: `变量模块「${node.name}」公式错误: ${err}`,
             });
           }
+        } else if (
+          rule.operator === 'empirical' &&
+          (!rule.empirical || rule.empirical.values.length === 0)
+        ) {
+          issues.push({
+            severity: 'warning',
+            nodeId: node.id,
+            message: `变量模块「${node.name}」(${rule.variableName}) 尚未导入有效的实测数据。`,
+          });
         }
       }
     }
@@ -336,15 +416,25 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
       for (const stmt of node.config.statements) {
         const key = stmt.targetKey.trim();
         if (!key) continue;
-        const err = validateSafeFormula(stmt.expression, localVars, {
-          allowUnknownAttr: true,
-        });
-        if (err) {
-          issues.push({
-            severity: 'error',
-            nodeId: node.id,
-            message: `自定义函数「${node.name}」(${key}) 公式错误: ${err}`,
+        if (stmt.mode === 'empirical') {
+          if (!stmt.empirical || stmt.empirical.values.length === 0) {
+            issues.push({
+              severity: 'warning',
+              nodeId: node.id,
+              message: `自定义函数「${node.name}」(${key}) 尚未导入有效的实测数据。`,
+            });
+          }
+        } else {
+          const err = validateSafeFormula(stmt.expression, localVars, {
+            allowUnknownAttr: true,
           });
+          if (err) {
+            issues.push({
+              severity: 'error',
+              nodeId: node.id,
+              message: `自定义函数「${node.name}」(${key}) 公式错误: ${err}`,
+            });
+          }
         }
         if (stmt.targetType === 'variable') {
           localVars.push(key);
@@ -352,7 +442,15 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
           localVars.push(`attr.${key}`, `attr_${key}`, key);
         }
       }
-      if (node.config.delayExpression.trim()) {
+      if (node.config.delayMode === 'empirical') {
+        if (!node.config.delayEmpirical || node.config.delayEmpirical.values.length === 0) {
+          issues.push({
+            severity: 'warning',
+            nodeId: node.id,
+            message: `自定义函数「${node.name}」延时尚未导入有效的实测数据。`,
+          });
+        }
+      } else if (node.config.delayExpression.trim()) {
         const err = validateSafeFormula(node.config.delayExpression, localVars, {
           allowUnknownAttr: true,
         });
@@ -397,7 +495,11 @@ export class DiscreteEventEngine {
   private resourceStats: Map<string, ResourceRuntimeStats> = new Map();
   private entityTypeStats: Map<string, EntityTypeStats> = new Map();
   private globalVars: Map<string, number> = new Map();
+  private varNumberTypes: Map<string, NumberType> = new Map();
   private empiricalCursors: Map<string, { index: number }> = new Map();
+  private entityVisitCounts: Map<number, number> = new Map();
+  private entityOutputInfo: Map<number, { nodeId: string; nodeName: string }> = new Map();
+  private skipEntityRecords: boolean;
 
   private createdCount = 0;
   private disposedCount = 0;
@@ -411,8 +513,9 @@ export class DiscreteEventEngine {
   private timeSeries: TimeSeriesPoint[] = [];
   private lastSampledClock = -Infinity;
 
-  constructor(model: SimModel) {
+  constructor(model: SimModel, options?: { skipEntityRecords?: boolean }) {
     this.model = structuredClone(model);
+    this.skipEntityRecords = Boolean(options?.skipEntityRecords);
     this.rng = new SeededRandom(this.model.settings.seed);
     this.nodeMap = new Map(this.model.nodes.map((n) => [n.id, n]));
     this.outgoingMap = new Map();
@@ -467,7 +570,10 @@ export class DiscreteEventEngine {
     for (const v of this.model.variables ?? []) {
       const key = v.name.trim();
       if (key) {
-        this.globalVars.set(key, Number.isFinite(v.initialValue) ? v.initialValue : 0);
+        const nType: NumberType = v.numberType === 'integer' ? 'integer' : 'decimal';
+        this.varNumberTypes.set(key, nType);
+        const initVal = Number.isFinite(v.initialValue) ? v.initialValue : 0;
+        this.globalVars.set(key, formatNumericByType(initVal, nType));
       }
     }
 
@@ -823,15 +929,17 @@ export class DiscreteEventEngine {
         const key = init.key.trim();
         if (!key) continue;
         if (init.valueType === 'distribution' && init.dist) {
-          attrs[key] = Number(
-            sampleDistribution(init.dist, nodeRng, {
-              formulaVars: this.buildFormulaContext(undefined, {
-                arrivals: nextCount,
-                ...this.numericAttrsToFormulaMap(attrs),
-              }),
-              empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:init:${init.id}`),
-            }).toFixed(3)
-          );
+          const sampled = sampleDistribution(init.dist, nodeRng, {
+            formulaVars: this.buildFormulaContext(undefined, {
+              arrivals: nextCount,
+              ...this.numericAttrsToFormulaMap(attrs),
+            }),
+            empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:init:${init.id}`),
+          });
+          attrs[key] =
+            init.numberType === 'integer'
+              ? Math.round(sampled)
+              : Number(sampled.toFixed(3));
         } else if (init.valueType === 'formula' && init.expression?.trim()) {
           try {
             const val = evaluateSafeFormula(
@@ -842,13 +950,22 @@ export class DiscreteEventEngine {
               }),
               { allowUnknownAttr: true, rng: nodeRng }
             );
-            attrs[key] = Number(val.toFixed(4));
+            attrs[key] = formatNumericByType(val, init.numberType);
           } catch {
             attrs[key] = 0;
           }
+        } else if (init.valueType === 'empirical') {
+          const val = drawEmpiricalValue(
+            init.empirical,
+            nodeRng,
+            this.getEmpiricalCursor(`${node.id}:init:${init.id}`)
+          );
+          attrs[key] = formatNumericByType(val, init.numberType);
         } else if (init.valueType === 'number') {
           const parsed = Number(init.value);
-          attrs[key] = Number.isFinite(parsed) ? parsed : 0;
+          attrs[key] = Number.isFinite(parsed)
+            ? formatNumericByType(parsed, init.numberType)
+            : 0;
         } else {
           attrs[key] = String(init.value ?? '');
         }
@@ -868,6 +985,7 @@ export class DiscreteEventEngine {
 
       this.entities.set(entity.id, entity);
       this.activeEntityIds.add(entity.id);
+      this.entityVisitCounts.set(entity.id, 1);
       this.createdCount++;
       stat.entries++;
       stat.exits++;
@@ -911,6 +1029,7 @@ export class DiscreteEventEngine {
 
   private handleEnterNode(node: SimNode, entity: SimEntity): void {
     entity.currentNodeId = node.id;
+    this.entityVisitCounts.set(entity.id, (this.entityVisitCounts.get(entity.id) ?? 0) + 1);
     const stat = this.nodeStats.get(node.id)!;
     stat.entries++;
 
@@ -972,12 +1091,14 @@ export class DiscreteEventEngine {
           typeof prevRaw === 'number' ? prevRaw : Number(prevRaw) || 0;
 
         if (rule.operator === 'sample' && rule.dist) {
-          const sampled = Number(
-            sampleDistribution(rule.dist, this.rng, {
-              formulaVars: this.buildFormulaContext(entity),
-              empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:assign:${rule.id}`),
-            }).toFixed(3)
-          );
+          const rawSampled = sampleDistribution(rule.dist, this.rng, {
+            formulaVars: this.buildFormulaContext(entity),
+            empiricalCursorRef: this.getEmpiricalCursor(`${node.id}:assign:${rule.id}`),
+          });
+          const sampled =
+            rule.numberType === 'integer'
+              ? Math.round(rawSampled)
+              : Number(rawSampled.toFixed(3));
           entity.attributes[key] = sampled;
           changes.push(`${key}=${sampled}`);
         } else if (rule.operator === 'formula' && rule.expression?.trim()) {
@@ -987,16 +1108,27 @@ export class DiscreteEventEngine {
               this.buildFormulaContext(entity),
               { allowUnknownAttr: true, rng: this.rng }
             );
-            const rounded = Number(val.toFixed(4));
+            const rounded = formatNumericByType(val, rule.numberType);
             entity.attributes[key] = rounded;
             changes.push(`${key}=${rounded}`);
           } catch {
             // Keep existing value if formula fails at runtime
           }
+        } else if (rule.operator === 'empirical') {
+          const rawVal = drawEmpiricalValue(
+            rule.empirical,
+            this.rng,
+            this.getEmpiricalCursor(`${node.id}:assign:${rule.id}`)
+          );
+          const formatted = formatNumericByType(rawVal, rule.numberType);
+          entity.attributes[key] = formatted;
+          changes.push(`${key}=${formatted}`);
         } else if (rule.operator === 'set') {
           if (rule.valueType === 'number') {
             const numVal = Number(rule.value);
-            entity.attributes[key] = Number.isFinite(numVal) ? numVal : 0;
+            entity.attributes[key] = Number.isFinite(numVal)
+              ? formatNumericByType(numVal, rule.numberType)
+              : 0;
           } else {
             entity.attributes[key] = String(rule.value ?? '');
           }
@@ -1007,7 +1139,7 @@ export class DiscreteEventEngine {
           if (rule.operator === 'add') nextVal = prevNum + operand;
           if (rule.operator === 'sub') nextVal = prevNum - operand;
           if (rule.operator === 'mul') nextVal = prevNum * operand;
-          nextVal = Number(nextVal.toFixed(4));
+          nextVal = formatNumericByType(nextVal, rule.numberType);
           entity.attributes[key] = nextVal;
           changes.push(`${key}=${nextVal}`);
         }
@@ -1127,6 +1259,13 @@ export class DiscreteEventEngine {
       } catch {
         groupKey = '__err__';
       }
+    } else if (cfg.rule === 'empirical') {
+      const empVal = drawEmpiricalValue(
+        cfg.matchEmpirical,
+        this.rng,
+        this.getEmpiricalCursor(`${node.id}:batch:rule`)
+      );
+      groupKey = String(Math.round(empVal * 1000) / 1000);
     }
 
     queue.push({
@@ -1217,6 +1356,7 @@ export class DiscreteEventEngine {
 
     this.entities.set(batchEntity.id, batchEntity);
     this.activeEntityIds.add(batchEntity.id);
+    this.entityVisitCounts.set(batchEntity.id, 1);
     this.ensureEntityTypeStats(batchEntity.entityType, batchEntity.color);
 
     stat.batchesFormed++;
@@ -1298,7 +1438,16 @@ export class DiscreteEventEngine {
 
     // Duplicate mode
     let copies = Math.max(1, Math.floor(cfg.duplicateCount || 1));
-    if (cfg.duplicateFormula?.trim()) {
+    const dupMode =
+      cfg.duplicateMode ?? (cfg.duplicateFormula?.trim() ? 'formula' : 'count');
+    if (dupMode === 'empirical') {
+      const val = drawEmpiricalValue(
+        cfg.duplicateEmpirical,
+        this.rng,
+        this.getEmpiricalCursor(`${node.id}:disbatch:dup`)
+      );
+      copies = Math.max(0, Math.min(50, Math.round(val)));
+    } else if (dupMode === 'formula' && cfg.duplicateFormula?.trim()) {
       try {
         const computed = evaluateSafeFormula(
           cfg.duplicateFormula,
@@ -1327,6 +1476,7 @@ export class DiscreteEventEngine {
       };
       this.entities.set(clone.id, clone);
       this.activeEntityIds.add(clone.id);
+      this.entityVisitCounts.set(clone.id, 1);
       this.createdCount++;
       this.ensureEntityTypeStats(clone.entityType, clone.color).created++;
       stat.unpackedCount++;
@@ -1386,7 +1536,8 @@ export class DiscreteEventEngine {
         node.config.mode === 'resource-available' ||
         node.config.mode === 'queue-threshold' ||
         node.config.mode === 'wip-below' ||
-        node.config.mode === 'formula'
+        node.config.mode === 'formula' ||
+        node.config.mode === 'empirical'
       ) {
         this.tryReleaseHoldNode(node);
       }
@@ -1399,6 +1550,19 @@ export class DiscreteEventEngine {
     const cfg = node.config;
 
     if (cfg.mode === 'wait-for-pickup' || cfg.mode === 'clock-interval') {
+      return;
+    }
+
+    if (cfg.mode === 'empirical') {
+      const val = drawEmpiricalValue(
+        cfg.releaseEmpirical,
+        this.rng,
+        this.getEmpiricalCursor(`${node.id}:hold:release`)
+      );
+      if (val > 0) {
+        const limit = cfg.releaseLimit > 0 ? cfg.releaseLimit : 1;
+        this.releaseFromHoldNode(node, limit);
+      }
       return;
     }
 
@@ -1555,7 +1719,18 @@ export class DiscreteEventEngine {
     );
 
     let dwell = Math.max(0, Number(cfg.dwellTime) || 0);
-    if (cfg.dwellFormula?.trim()) {
+    const dwellMode =
+      cfg.dwellMode ?? (cfg.dwellFormula?.trim() ? 'formula' : 'fixed');
+    if (dwellMode === 'empirical') {
+      dwell = Math.max(
+        0,
+        drawEmpiricalValue(
+          cfg.dwellEmpirical,
+          this.rng,
+          this.getEmpiricalCursor(`${node.id}:pickup:dwell`)
+        )
+      );
+    } else if (dwellMode === 'formula' && cfg.dwellFormula?.trim()) {
       try {
         dwell = Math.max(
           0,
@@ -1922,7 +2097,14 @@ export class DiscreteEventEngine {
       const prev = this.globalVars.get(key) ?? 0;
       let nextVal = prev;
 
-      if (rule.operator === 'formula' && rule.expression?.trim()) {
+      if (rule.operator === 'empirical') {
+        const drawn = drawEmpiricalValue(
+          rule.empirical,
+          this.rng,
+          this.getEmpiricalCursor(`${node.id}:var:${rule.id}`)
+        );
+        nextVal = rule.empiricalOp === 'add' ? prev + drawn : drawn;
+      } else if (rule.operator === 'formula' && rule.expression?.trim()) {
         try {
           const ctx = this.buildFormulaContext(entity);
           nextVal = evaluateSafeFormula(rule.expression, ctx, {
@@ -1950,7 +2132,7 @@ export class DiscreteEventEngine {
         }
       }
 
-      const rounded = Math.round(nextVal * 10000) / 10000;
+      const rounded = formatNumericByType(nextVal, this.varNumberTypes.get(key));
       this.globalVars.set(key, rounded);
       changes.push(`${key}=${rounded}`);
     }
@@ -1970,7 +2152,16 @@ export class DiscreteEventEngine {
     const stat = this.nodeStats.get(node.id)!;
     let delay = 0;
 
-    if (cfg.delayExpression.trim()) {
+    if (cfg.delayMode === 'empirical') {
+      delay = Math.max(
+        0,
+        drawEmpiricalValue(
+          cfg.delayEmpirical,
+          this.rng,
+          this.getEmpiricalCursor(`${node.id}:custom:delay`)
+        )
+      );
+    } else if (cfg.delayExpression.trim()) {
       try {
         const ctx = this.buildFormulaContext(entity);
         delay = Math.max(
@@ -2028,14 +2219,36 @@ export class DiscreteEventEngine {
     const changes: string[] = [];
     for (const stmt of node.config.statements) {
       const key = stmt.targetKey.trim();
-      if (!key || !stmt.expression.trim()) continue;
+      if (!key) continue;
+      const effType: NumberType | undefined =
+        stmt.numberType ??
+        (stmt.targetType === 'variable' ? this.varNumberTypes.get(key) : undefined);
+
+      if (stmt.mode === 'empirical') {
+        const drawn = drawEmpiricalValue(
+          stmt.empirical,
+          this.rng,
+          this.getEmpiricalCursor(`${node.id}:custom:stmt:${stmt.id}`)
+        );
+        const rounded = formatNumericByType(drawn, effType);
+        if (stmt.targetType === 'variable') {
+          this.globalVars.set(key, rounded);
+          changes.push(`var:${key}=${rounded}`);
+        } else {
+          entity.attributes[key] = rounded;
+          changes.push(`attr.${key}=${rounded}`);
+        }
+        continue;
+      }
+
+      if (!stmt.expression.trim()) continue;
       try {
         const ctx = this.buildFormulaContext(entity);
         const val = evaluateSafeFormula(stmt.expression, ctx, {
           allowUnknownAttr: true,
           rng: this.rng,
         });
-        const rounded = Math.round(val * 10000) / 10000;
+        const rounded = formatNumericByType(val, effType);
         if (stmt.targetType === 'variable') {
           this.globalVars.set(key, rounded);
           changes.push(`var:${key}=${rounded}`);
@@ -2075,6 +2288,7 @@ export class DiscreteEventEngine {
 
     entity.disposedAt = this.clock;
     entity.currentNodeId = null;
+    this.entityOutputInfo.set(entity.id, { nodeId: node.id, nodeName: node.name });
     this.activeEntityIds.delete(entity.id);
 
     const cycleTime = this.clock - entity.createdAt;
@@ -2178,6 +2392,34 @@ export class DiscreteEventEngine {
       if (ent) activeEntities.push({ ...ent, attributes: { ...ent.attributes } });
     }
 
+    let entityRecords: EntityRecord[] | undefined;
+    if (!this.skipEntityRecords) {
+      entityRecords = [];
+      const MAX_RECORDS = 4000;
+      for (const ent of this.entities.values()) {
+        if (entityRecords.length >= MAX_RECORDS) break;
+        const isDisposed = ent.disposedAt !== undefined;
+        const outInfo = this.entityOutputInfo.get(ent.id);
+        const curNode = ent.currentNodeId ? this.nodeMap.get(ent.currentNodeId) : undefined;
+        entityRecords.push({
+          id: ent.id,
+          entityType: ent.entityType,
+          color: ent.color,
+          status: isDisposed ? 'disposed' : 'active',
+          createdAt: ent.createdAt,
+          disposedAt: ent.disposedAt ?? null,
+          cycleTime: isDisposed ? ent.disposedAt! - ent.createdAt : this.clock - ent.createdAt,
+          waitTime: ent.totalWaitTime,
+          serviceTime: ent.totalServiceTime,
+          outputNodeId: outInfo?.nodeId,
+          outputNodeName: outInfo?.nodeName,
+          currentNodeName: curNode?.name,
+          visitedCount: this.entityVisitCounts.get(ent.id) ?? 1,
+          attributes: { ...ent.attributes },
+        });
+      }
+    }
+
     return {
       clock: this.clock,
       horizon: this.model.settings.horizon,
@@ -2203,6 +2445,7 @@ export class DiscreteEventEngine {
       entityTypeStats: entityTypeStatsObj,
       variables: Object.fromEntries(this.globalVars.entries()),
       activeEntities,
+      entityRecords,
       recentTransits: [...this.recentTransits],
       trace: [...this.trace],
       timeSeries: [...this.timeSeries],

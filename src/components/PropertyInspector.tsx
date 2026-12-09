@@ -23,6 +23,7 @@ import type {
   HoldNode,
   InputNode,
   ModelValidationIssue,
+  NumberType,
   OutputNode,
   PickupNode,
   ProcessAction,
@@ -52,6 +53,7 @@ interface PropertyInspectorProps {
   onUpdateSettings: (next: SimSettings) => void;
   onUpdateVariables?: (next: GlobalVariableDef[]) => void;
   onSaveCustomTemplate?: (tpl: CustomModuleTemplate) => void;
+  onOpenEntityRecords?: () => void;
 }
 
 const ENTITY_COLORS = [
@@ -78,6 +80,7 @@ export function PropertyInspector({
   onUpdateSettings,
   onUpdateVariables,
   onSaveCustomTemplate,
+  onOpenEntityRecords,
 }: PropertyInspectorProps) {
   if (selectedEdge) {
     const src = allNodes.find((n) => n.id === selectedEdge.sourceId);
@@ -301,6 +304,8 @@ export function PropertyInspector({
               <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
                 {variables.map((v, idx) => {
                   const liveVal = snapshot.variables?.[v.name] ?? v.initialValue;
+                  const numType: NumberType =
+                    v.numberType === 'integer' ? 'integer' : 'decimal';
                   const patchVar = (patch: Partial<GlobalVariableDef>) => {
                     if (!onUpdateVariables) return;
                     const next = [...variables];
@@ -362,15 +367,37 @@ export function PropertyInspector({
                           <option value="parameter">参数 (可优化)</option>
                           <option value="accumulator">累计指标</option>
                         </select>
+                        <select
+                          aria-label={`数值属性 ${v.name}`}
+                          value={numType}
+                          onChange={(e) => {
+                            const nextType = e.target.value as NumberType;
+                            patchVar({
+                              numberType: nextType,
+                              initialValue:
+                                nextType === 'integer'
+                                  ? Math.round(v.initialValue)
+                                  : v.initialValue,
+                            });
+                          }}
+                          className="h-6 px-1 text-[10px] bg-white border border-slate-200 rounded cursor-pointer"
+                        >
+                          <option value="decimal">小数</option>
+                          <option value="integer">整数</option>
+                        </select>
                         <input
                           type="number"
                           aria-label={`变量初值 ${v.name}`}
-                          step="any"
+                          step={numType === 'integer' ? 1 : 'any'}
                           value={v.initialValue}
-                          onChange={(e) =>
-                            patchVar({ initialValue: Number(e.target.value) || 0 })
-                          }
-                          className="w-16 h-6 px-1.5 text-[11px] font-mono tabular-nums bg-white border border-slate-200 rounded"
+                          onChange={(e) => {
+                            const raw = Number(e.target.value) || 0;
+                            patchVar({
+                              initialValue:
+                                numType === 'integer' ? Math.round(raw) : raw,
+                            });
+                          }}
+                          className="w-14 h-6 px-1.5 text-[11px] font-mono tabular-nums bg-white border border-slate-200 rounded"
                         />
                         <input
                           type="text"
@@ -378,10 +405,17 @@ export function PropertyInspector({
                           value={v.unit}
                           onChange={(e) => patchVar({ unit: e.target.value })}
                           placeholder="单位"
-                          className="w-11 h-6 px-1 text-[10px] font-mono bg-white border border-slate-200 rounded"
+                          className="w-9 h-6 px-1 text-[10px] font-mono bg-white border border-slate-200 rounded"
                         />
                         <span className="ml-auto text-[11px] font-mono tabular-nums text-sky-700 font-semibold whitespace-nowrap">
-                          ={Number.isFinite(liveVal) ? (Math.abs(liveVal) >= 100 ? liveVal.toFixed(0) : liveVal.toFixed(1)) : '0'}
+                          =
+                          {Number.isFinite(liveVal)
+                            ? numType === 'integer'
+                              ? String(Math.round(liveVal))
+                              : Math.abs(liveVal) >= 100
+                              ? liveVal.toFixed(0)
+                              : liveVal.toFixed(1)
+                            : '0'}
                         </span>
                       </div>
                     </div>
@@ -673,7 +707,13 @@ export function PropertyInspector({
 
         {/* OUTPUT INSPECTOR */}
         {selectedNode.type === 'output' && (
-          <OutputInspectorSection node={selectedNode} onUpdate={onUpdateNode} />
+          <OutputInspectorSection
+            node={selectedNode}
+            snapshot={snapshot}
+            timeUnit={settings.timeUnit}
+            onUpdate={onUpdateNode}
+            onOpenEntityRecords={onOpenEntityRecords}
+          />
         )}
 
         {/* Live Runtime Metrics for Selected Node */}
@@ -979,6 +1019,13 @@ function InputInspectorSection({
                             vt === 'formula'
                               ? attr.expression ?? 'if(rand() < 0.3, 2, 1)'
                               : attr.expression,
+                          empirical:
+                            vt === 'empirical'
+                              ? attr.empirical ?? {
+                                  mode: 'sequence-loop',
+                                  values: [1, 2, 1, 3, 2, 1],
+                                }
+                              : attr.empirical,
                         };
                         updateCfg({ initialAttributes: next });
                       }}
@@ -986,7 +1033,8 @@ function InputInspectorSection({
                     >
                       <option value="number">数值</option>
                       <option value="string">文本</option>
-                      <option value="distribution">随机/实测</option>
+                      <option value="distribution">随机分布</option>
+                      <option value="empirical">导入实测数据</option>
                       <option value="formula">自定义函数</option>
                     </select>
                     <button
@@ -1014,43 +1062,133 @@ function InputInspectorSection({
                       formulaSampleVars={formulaSampleVars}
                       onChange={(dist) => {
                         const next = [...cfg.initialAttributes];
-                        next[idx] = { ...attr, dist };
+                        next[idx] = { ...attr, dist, numberType: dist.numberType };
                         updateCfg({ initialAttributes: next });
                       }}
                     />
-                  ) : attr.valueType === 'formula' ? (
-                    <div className="space-y-1">
-                      <input
-                        type="text"
-                        aria-label="初始属性公式"
-                        value={attr.expression ?? ''}
-                        onChange={(e) => {
+                  ) : attr.valueType === 'empirical' ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-500">实测属性数值类型</span>
+                        <select
+                          aria-label={`初始属性实测数值类型 ${attr.key}`}
+                          value={attr.numberType === 'integer' ? 'integer' : 'decimal'}
+                          onChange={(e) => {
+                            const next = [...cfg.initialAttributes];
+                            next[idx] = {
+                              ...attr,
+                              numberType: e.target.value as NumberType,
+                            };
+                            updateCfg({ initialAttributes: next });
+                          }}
+                          className="h-6 px-1.5 text-[10px] bg-white border border-slate-200 rounded shrink-0"
+                        >
+                          <option value="decimal">小数</option>
+                          <option value="integer">整数</option>
+                        </select>
+                      </div>
+                      <EmpiricalDataEditor
+                        idPrefix={`init-emp-${attr.id}`}
+                        label={`属性 ${attr.key || 'attr'} 实测数据`}
+                        value={attr.empirical}
+                        onChange={(empirical) => {
                           const next = [...cfg.initialAttributes];
-                          next[idx] = { ...attr, expression: e.target.value };
+                          next[idx] = { ...attr, empirical };
                           updateCfg({ initialAttributes: next });
                         }}
-                        placeholder="如: if(rand() < 0.25, 2, 1)"
-                        className={`w-full h-7 px-2 text-xs font-mono bg-white border rounded ${
-                          attrFormulaErr ? 'border-rose-400' : 'border-slate-200'
-                        }`}
                       />
+                    </div>
+                  ) : attr.valueType === 'formula' ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          aria-label="初始属性公式"
+                          value={attr.expression ?? ''}
+                          onChange={(e) => {
+                            const next = [...cfg.initialAttributes];
+                            next[idx] = { ...attr, expression: e.target.value };
+                            updateCfg({ initialAttributes: next });
+                          }}
+                          placeholder="如: if(rand() < 0.25, 2, 1)"
+                          className={`flex-1 min-w-0 h-7 px-2 text-xs font-mono bg-white border rounded ${
+                            attrFormulaErr ? 'border-rose-400' : 'border-slate-200'
+                          }`}
+                        />
+                        <select
+                          aria-label={`初始属性数值类型 ${attr.key}`}
+                          value={attr.numberType === 'integer' ? 'integer' : 'decimal'}
+                          onChange={(e) => {
+                            const next = [...cfg.initialAttributes];
+                            next[idx] = {
+                              ...attr,
+                              numberType: e.target.value as NumberType,
+                            };
+                            updateCfg({ initialAttributes: next });
+                          }}
+                          className="h-7 px-1 text-[11px] bg-white border border-slate-200 rounded shrink-0"
+                        >
+                          <option value="decimal">小数</option>
+                          <option value="integer">整数</option>
+                        </select>
+                      </div>
                       {attrFormulaErr && (
                         <p className="text-[10px] text-rose-600">{attrFormulaErr}</p>
                       )}
                     </div>
+                  ) : attr.valueType === 'number' ? (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        aria-label="初始属性值"
+                        step={attr.numberType === 'integer' ? 1 : 'any'}
+                        value={attr.value ?? 0}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const next = [...cfg.initialAttributes];
+                          next[idx] = {
+                            ...attr,
+                            value:
+                              attr.numberType === 'integer'
+                                ? Math.round(raw || 0)
+                                : raw,
+                          };
+                          updateCfg({ initialAttributes: next });
+                        }}
+                        className="flex-1 min-w-0 h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
+                      />
+                      <select
+                        aria-label={`初始属性数值类型 ${attr.key}`}
+                        value={attr.numberType === 'integer' ? 'integer' : 'decimal'}
+                        onChange={(e) => {
+                          const nt = e.target.value as NumberType;
+                          const next = [...cfg.initialAttributes];
+                          next[idx] = {
+                            ...attr,
+                            numberType: nt,
+                            value:
+                              nt === 'integer'
+                                ? Math.round(Number(attr.value) || 0)
+                                : attr.value,
+                          };
+                          updateCfg({ initialAttributes: next });
+                        }}
+                        className="h-7 px-1.5 text-[11px] bg-white border border-slate-200 rounded shrink-0"
+                      >
+                        <option value="decimal">小数</option>
+                        <option value="integer">整数</option>
+                      </select>
+                    </div>
                   ) : (
                     <input
-                      type={attr.valueType === 'number' ? 'number' : 'text'}
+                      type="text"
                       aria-label="初始属性值"
                       value={attr.value ?? ''}
                       onChange={(e) => {
                         const next = [...cfg.initialAttributes];
                         next[idx] = {
                           ...attr,
-                          value:
-                            attr.valueType === 'number'
-                              ? Number(e.target.value)
-                              : e.target.value,
+                          value: e.target.value,
                         };
                         updateCfg({ initialAttributes: next });
                       }}
@@ -1431,6 +1569,13 @@ function AssignInspectorSection({
                               op === 'formula'
                                 ? rule.expression ?? 'attr.priority + 1'
                                 : rule.expression,
+                            empirical:
+                              op === 'empirical'
+                                ? rule.empirical ?? {
+                                    mode: 'sequence-loop',
+                                    values: [1, 2, 1, 3, 2],
+                                  }
+                                : rule.empirical,
                           });
                         }}
                         className="h-7 px-1.5 text-xs bg-white border border-slate-200 rounded"
@@ -1439,7 +1584,8 @@ function AssignInspectorSection({
                         <option value="add">增加 (+=)</option>
                         <option value="sub">减少 (-=)</option>
                         <option value="mul">乘以 (*=)</option>
-                        <option value="sample">随机/实测采样</option>
+                        <option value="sample">随机采样</option>
+                        <option value="empirical">导入实测数据</option>
                         <option value="formula">自定义公式 (=)</option>
                       </select>
                     </div>
@@ -1451,20 +1597,60 @@ function AssignInspectorSection({
                         value={rule.dist ?? { type: 'uniform', min: 1, max: 5 }}
                         knownFormulaVars={knownFormulaVars}
                         formulaSampleVars={formulaSampleVars}
-                        onChange={(dist) => updateRule({ dist })}
+                        onChange={(dist) => updateRule({ dist, numberType: dist.numberType })}
                       />
+                    ) : rule.operator === 'empirical' ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] text-slate-500">实测赋值数值类型</span>
+                          <select
+                            aria-label={`赋值实测数值属性 ${idx + 1}`}
+                            value={rule.numberType === 'integer' ? 'integer' : 'decimal'}
+                            onChange={(e) =>
+                              updateRule({
+                                numberType: e.target.value as NumberType,
+                              })
+                            }
+                            className="h-6 px-1.5 text-[10px] bg-white border border-slate-200 rounded shrink-0"
+                          >
+                            <option value="decimal">小数</option>
+                            <option value="integer">整数</option>
+                          </select>
+                        </div>
+                        <EmpiricalDataEditor
+                          idPrefix={`asg-emp-${rule.id}`}
+                          label={`属性 ${rule.key || 'attr'} 实测值`}
+                          value={rule.empirical}
+                          onChange={(empirical) => updateRule({ empirical })}
+                        />
+                      </div>
                     ) : rule.operator === 'formula' ? (
                       <div className="space-y-1">
-                        <input
-                          type="text"
-                          aria-label="赋值公式"
-                          value={rule.expression ?? ''}
-                          onChange={(e) => updateRule({ expression: e.target.value })}
-                          placeholder="如: if(cycleTime > 10, attr.priority + 2, 1)"
-                          className={`w-full h-7 px-2 text-xs font-mono bg-white border rounded ${
-                            ruleFormulaErr ? 'border-rose-400' : 'border-slate-200'
-                          }`}
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="赋值公式"
+                            value={rule.expression ?? ''}
+                            onChange={(e) => updateRule({ expression: e.target.value })}
+                            placeholder="如: if(cycleTime > 10, attr.priority + 2, 1)"
+                            className={`flex-1 min-w-0 h-7 px-2 text-xs font-mono bg-white border rounded ${
+                              ruleFormulaErr ? 'border-rose-400' : 'border-slate-200'
+                            }`}
+                          />
+                          <select
+                            aria-label={`赋值数值属性 ${idx + 1}`}
+                            value={rule.numberType === 'integer' ? 'integer' : 'decimal'}
+                            onChange={(e) =>
+                              updateRule({
+                                numberType: e.target.value as NumberType,
+                              })
+                            }
+                            className="h-7 px-1 text-[11px] bg-white border border-slate-200 rounded shrink-0"
+                          >
+                            <option value="decimal">小数</option>
+                            <option value="integer">整数</option>
+                          </select>
+                        </div>
                         {ruleFormulaErr && (
                           <p className="text-[10px] text-rose-600">{ruleFormulaErr}</p>
                         )}
@@ -1486,6 +1672,26 @@ function AssignInspectorSection({
                             <option value="string">文本</option>
                           </select>
                         )}
+                        {(rule.operator !== 'set' || rule.valueType === 'number') && (
+                          <select
+                            aria-label={`赋值数值属性 ${idx + 1}`}
+                            value={rule.numberType === 'integer' ? 'integer' : 'decimal'}
+                            onChange={(e) => {
+                              const nt = e.target.value as NumberType;
+                              updateRule({
+                                numberType: nt,
+                                value:
+                                  nt === 'integer'
+                                    ? Math.round(Number(rule.value) || 0)
+                                    : rule.value,
+                              });
+                            }}
+                            className="h-7 px-1 text-[11px] bg-white border border-slate-200 rounded shrink-0"
+                          >
+                            <option value="decimal">小数</option>
+                            <option value="integer">整数</option>
+                          </select>
+                        )}
                         <input
                           type={
                             rule.operator !== 'set' || rule.valueType === 'number'
@@ -1493,18 +1699,29 @@ function AssignInspectorSection({
                               : 'text'
                           }
                           aria-label="赋值数值"
-                          step="any"
+                          step={
+                            (rule.operator !== 'set' || rule.valueType === 'number') &&
+                            rule.numberType === 'integer'
+                              ? 1
+                              : 'any'
+                          }
                           value={rule.value}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const isNumeric =
+                              rule.operator !== 'set' || rule.valueType === 'number';
+                            if (!isNumeric) {
+                              updateRule({ value: e.target.value });
+                              return;
+                            }
+                            const raw = Number(e.target.value);
                             updateRule({
                               value:
-                                rule.operator !== 'set' ||
-                                rule.valueType === 'number'
-                                  ? Number(e.target.value)
-                                  : e.target.value,
-                            })
-                          }
-                          className="flex-1 h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
+                                rule.numberType === 'integer'
+                                  ? Math.round(raw || 0)
+                                  : raw,
+                            });
+                          }}
+                          className="flex-1 min-w-0 h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
                         />
                       </div>
                     )}
@@ -1832,6 +2049,13 @@ function BatchInspectorSection({
                 nextRule === 'formula'
                   ? cfg.matchFormula ?? 'attr.priority >= 2 ? 1 : 0'
                   : cfg.matchFormula,
+              matchEmpirical:
+                nextRule === 'empirical'
+                  ? cfg.matchEmpirical ?? {
+                      mode: 'sequence-loop',
+                      values: [1, 1, 2, 2, 1, 2],
+                    }
+                  : cfg.matchEmpirical,
             });
           }}
           className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
@@ -1839,6 +2063,7 @@ function BatchInspectorSection({
           <option value="any">任意实体凑满成批 (Any Entity)</option>
           <option value="by-attribute">按相同属性值分组 (By Attribute)</option>
           <option value="formula">按自定义函数分组 (By Formula)</option>
+          <option value="empirical">按实测分组数据 (Empirical)</option>
         </select>
       </div>
 
@@ -1883,6 +2108,16 @@ function BatchInspectorSection({
             <p className="text-[10px] text-rose-600">{batchFormulaErr}</p>
           )}
         </div>
+      )}
+
+      {cfg.rule === 'empirical' && (
+        <EmpiricalDataEditor
+          idPrefix={`batch-emp-${node.id}`}
+          label="实测分组编码序列"
+          value={cfg.matchEmpirical}
+          onChange={(matchEmpirical) => updateCfg({ matchEmpirical })}
+          hint="相同数值的实体将归为一组，凑满 Batch Size 后自动打包放行。"
+        />
       )}
 
       <div className="grid grid-cols-2 gap-2">
@@ -1941,8 +2176,11 @@ function DisbatchInspectorSection({
   const updateCfg = (patch: Partial<DisbatchNode['config']>) =>
     onUpdate({ ...node, config: { ...cfg, ...patch } });
 
+  const dupMode =
+    cfg.duplicateMode ?? (cfg.duplicateFormula?.trim() ? 'formula' : 'count');
+
   const dupFormulaErr =
-    cfg.mode === 'duplicate' && cfg.duplicateFormula?.trim()
+    cfg.mode === 'duplicate' && dupMode === 'formula' && cfg.duplicateFormula?.trim()
       ? validateSafeFormula(cfg.duplicateFormula, knownFormulaVars, {
           allowUnknownAttr: true,
         })
@@ -1986,46 +2224,92 @@ function DisbatchInspectorSection({
         <div className="space-y-3">
           <div>
             <label
-              htmlFor="disbatch-dup-count"
-              className="block text-xs font-medium text-slate-600 mb-1"
+              htmlFor="disbatch-dup-mode"
+              className="block text-[11px] text-slate-500 mb-1"
             >
-              默认额外复制份数
+              复制份数来源
             </label>
-            <input
-              id="disbatch-dup-count"
-              type="number"
-              min={1}
-              max={20}
-              value={cfg.duplicateCount}
-              onChange={(e) =>
+            <select
+              id="disbatch-dup-mode"
+              value={dupMode}
+              onChange={(e) => {
+                const nextDupMode = e.target.value as 'count' | 'formula' | 'empirical';
                 updateCfg({
-                  duplicateCount: Math.max(1, Number(e.target.value) || 1),
-                })
-              }
-              className="w-full h-8 px-2.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
-            />
-          </div>
-          <div className="space-y-1">
-            <label
-              htmlFor="disbatch-dup-formula"
-              className="block text-[11px] text-slate-500"
+                  duplicateMode: nextDupMode,
+                  duplicateEmpirical:
+                    nextDupMode === 'empirical'
+                      ? cfg.duplicateEmpirical ?? {
+                          mode: 'sequence-loop',
+                          values: [1, 2, 1, 3, 2],
+                        }
+                      : cfg.duplicateEmpirical,
+                });
+              }}
+              className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
             >
-              动态复制份数函数 (可选，覆盖上方默认值)
-            </label>
-            <input
-              id="disbatch-dup-formula"
-              type="text"
-              value={cfg.duplicateFormula ?? ''}
-              onChange={(e) => updateCfg({ duplicateFormula: e.target.value })}
-              placeholder="留空用固定份数；如: max(1, attr.priority)"
-              className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
-                dupFormulaErr ? 'border-rose-400' : 'border-slate-200'
-              }`}
-            />
-            {dupFormulaErr && (
-              <p className="text-[10px] text-rose-600">{dupFormulaErr}</p>
-            )}
+              <option value="count">固定复制份数 (Fixed Count)</option>
+              <option value="formula">自定义公式 (Formula)</option>
+              <option value="empirical">导入实测复制份数 (Empirical)</option>
+            </select>
           </div>
+
+          {dupMode === 'count' && (
+            <div>
+              <label
+                htmlFor="disbatch-dup-count"
+                className="block text-xs font-medium text-slate-600 mb-1"
+              >
+                额外复制份数
+              </label>
+              <input
+                id="disbatch-dup-count"
+                type="number"
+                min={1}
+                max={20}
+                value={cfg.duplicateCount}
+                onChange={(e) =>
+                  updateCfg({
+                    duplicateCount: Math.max(1, Number(e.target.value) || 1),
+                  })
+                }
+                className="w-full h-8 px-2.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
+              />
+            </div>
+          )}
+
+          {dupMode === 'formula' && (
+            <div className="space-y-1">
+              <label
+                htmlFor="disbatch-dup-formula"
+                className="block text-[11px] text-slate-500"
+              >
+                动态复制份数函数
+              </label>
+              <input
+                id="disbatch-dup-formula"
+                type="text"
+                value={cfg.duplicateFormula ?? ''}
+                onChange={(e) => updateCfg({ duplicateFormula: e.target.value })}
+                placeholder="如: max(1, attr.priority)"
+                className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+                  dupFormulaErr ? 'border-rose-400' : 'border-slate-200'
+                }`}
+              />
+              {dupFormulaErr && (
+                <p className="text-[10px] text-rose-600">{dupFormulaErr}</p>
+              )}
+            </div>
+          )}
+
+          {dupMode === 'empirical' && (
+            <EmpiricalDataEditor
+              idPrefix={`disbatch-emp-${node.id}`}
+              label="实测复制份数序列"
+              value={cfg.duplicateEmpirical}
+              onChange={(duplicateEmpirical) => updateCfg({ duplicateEmpirical })}
+              hint="每次进入拆包模块时，取对应实测整数份数生成下游子实体。"
+            />
+          )}
         </div>
       )}
     </div>
@@ -2076,6 +2360,13 @@ function HoldInspectorSection({
                 nextMode === 'formula'
                   ? cfg.releaseFormula ?? 'queueLen >= 3 || wip < 8'
                   : cfg.releaseFormula,
+              releaseEmpirical:
+                nextMode === 'empirical'
+                  ? cfg.releaseEmpirical ?? {
+                      mode: 'sequence-loop',
+                      values: [1, 0, 1, 1, 0, 1],
+                    }
+                  : cfg.releaseEmpirical,
             });
           }}
           className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
@@ -2086,6 +2377,7 @@ function HoldInspectorSection({
           <option value="wip-below">扫描条件: 下游 WIP 低于上限放行</option>
           <option value="clock-interval">定时闸门: 固定时间周期放行</option>
           <option value="formula">自定义放行条件 (Custom Formula)</option>
+          <option value="empirical">实测放行条件 (Empirical Trace &gt; 0)</option>
         </select>
       </div>
 
@@ -2331,6 +2623,38 @@ function HoldInspectorSection({
           </div>
         </div>
       )}
+
+      {cfg.mode === 'empirical' && (
+        <div className="space-y-2.5 pt-2 border-t border-slate-100">
+          <EmpiricalDataEditor
+            idPrefix={`hold-emp-${node.id}`}
+            label="实测放行闸门信号 (>0 放行)"
+            value={cfg.releaseEmpirical}
+            onChange={(releaseEmpirical) => updateCfg({ releaseEmpirical })}
+            hint="当读取到的样本值大于 0 时按单次放行上限放行排队实体。"
+          />
+          <div>
+            <label
+              htmlFor="hold-limit-5"
+              className="block text-[11px] text-slate-500 mb-1"
+            >
+              单次放行上限 (0=全放)
+            </label>
+            <input
+              id="hold-limit-5"
+              type="number"
+              min={0}
+              value={cfg.releaseLimit}
+              onChange={(e) =>
+                updateCfg({
+                  releaseLimit: Math.max(0, Number(e.target.value) || 0),
+                })
+              }
+              className="w-full h-8 px-2 text-xs font-mono border border-slate-200 rounded-md"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2353,11 +2677,15 @@ function PickupInspectorSection({
     onUpdate({ ...node, config: { ...cfg, ...patch } });
   const holdNodes = allNodes.filter((n) => n.type === 'hold');
 
-  const dwellFormulaErr = cfg.dwellFormula?.trim()
-    ? validateSafeFormula(cfg.dwellFormula, knownFormulaVars, {
-        allowUnknownAttr: true,
-      })
-    : null;
+  const dwellMode =
+    cfg.dwellMode ?? (cfg.dwellFormula?.trim() ? 'formula' : 'fixed');
+
+  const dwellFormulaErr =
+    dwellMode === 'formula' && cfg.dwellFormula?.trim()
+      ? validateSafeFormula(cfg.dwellFormula, knownFormulaVars, {
+          allowUnknownAttr: true,
+        })
+      : null;
 
   return (
     <div className="space-y-4">
@@ -2405,6 +2733,39 @@ function PickupInspectorSection({
         </div>
         <div>
           <label
+            htmlFor="pickup-dwell-mode"
+            className="block text-[11px] text-slate-500 mb-1"
+          >
+            装卸耗时方式
+          </label>
+          <select
+            id="pickup-dwell-mode"
+            value={dwellMode}
+            onChange={(e) => {
+              const nextM = e.target.value as 'fixed' | 'formula' | 'empirical';
+              updateCfg({
+                dwellMode: nextM,
+                dwellEmpirical:
+                  nextM === 'empirical'
+                    ? cfg.dwellEmpirical ?? {
+                        mode: 'random-sample',
+                        values: [0.8, 1.2, 1.0, 1.5, 0.9],
+                      }
+                    : cfg.dwellEmpirical,
+              });
+            }}
+            className="w-full h-8 px-2 text-xs bg-white border border-slate-200 rounded-md"
+          >
+            <option value="fixed">固定停靠耗时</option>
+            <option value="formula">动态耗时公式</option>
+            <option value="empirical">导入实测耗时</option>
+          </select>
+        </div>
+      </div>
+
+      {dwellMode === 'fixed' && (
+        <div>
+          <label
             htmlFor="pickup-dwell"
             className="block text-[11px] text-slate-500 mb-1"
           >
@@ -2422,29 +2783,41 @@ function PickupInspectorSection({
             className="w-full h-8 px-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
           />
         </div>
-      </div>
+      )}
 
-      <div className="space-y-1">
-        <label
-          htmlFor="pickup-dwell-formula"
-          className="block text-[11px] text-slate-500"
-        >
-          动态装卸耗时公式 (可选，覆盖固定停靠耗时)
-        </label>
-        <input
-          id="pickup-dwell-formula"
-          type="text"
-          value={cfg.dwellFormula ?? ''}
-          onChange={(e) => updateCfg({ dwellFormula: e.target.value })}
-          placeholder="如: 0.5 + 0.2 * batchSize"
-          className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
-            dwellFormulaErr ? 'border-rose-400' : 'border-slate-200'
-          }`}
+      {dwellMode === 'formula' && (
+        <div className="space-y-1">
+          <label
+            htmlFor="pickup-dwell-formula"
+            className="block text-[11px] text-slate-500"
+          >
+            动态装卸耗时公式 ({timeUnit})
+          </label>
+          <input
+            id="pickup-dwell-formula"
+            type="text"
+            value={cfg.dwellFormula ?? ''}
+            onChange={(e) => updateCfg({ dwellFormula: e.target.value })}
+            placeholder="如: 0.5 + 0.2 * batchSize"
+            className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+              dwellFormulaErr ? 'border-rose-400' : 'border-slate-200'
+            }`}
+          />
+          {dwellFormulaErr && (
+            <p className="text-[10px] text-rose-600">{dwellFormulaErr}</p>
+          )}
+        </div>
+      )}
+
+      {dwellMode === 'empirical' && (
+        <EmpiricalDataEditor
+          idPrefix={`pickup-emp-${node.id}`}
+          label="实测装卸停靠耗时"
+          unit={timeUnit}
+          value={cfg.dwellEmpirical}
+          onChange={(dwellEmpirical) => updateCfg({ dwellEmpirical })}
         />
-        {dwellFormulaErr && (
-          <p className="text-[10px] text-rose-600">{dwellFormulaErr}</p>
-        )}
-      </div>
+      )}
 
       <div>
         <label
@@ -2492,11 +2865,26 @@ function PickupInspectorSection({
 
 function OutputInspectorSection({
   node,
+  snapshot,
+  timeUnit,
   onUpdate,
+  onOpenEntityRecords,
 }: {
   node: OutputNode;
+  snapshot: SimSnapshot;
+  timeUnit: SimSettings['timeUnit'];
   onUpdate: (next: SimNode) => void;
+  onOpenEntityRecords?: () => void;
 }) {
+  const recentNodeRecords = useMemo(
+    () =>
+      (snapshot.entityRecords ?? [])
+        .filter((r) => r.status === 'disposed' && (!r.outputNodeId || r.outputNodeId === node.id))
+        .slice(-5)
+        .reverse(),
+    [snapshot.entityRecords, node.id]
+  );
+
   return (
     <div className="space-y-3">
       <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -2514,8 +2902,49 @@ function OutputInspectorSection({
         <span>计入系统实体周期与吞吐统计 (Record Entity Statistics)</span>
       </label>
       <p className="text-[11px] text-slate-500 leading-relaxed">
-        实体进入 Output (Dispose) 模块后将释放残留占用资源、记录从创建到离开的总驻留周期 (Cycle Time) 并退出系统。
+        实体进入 Output (Dispose) 模块后将释放残留占用资源、记录从创建到离开的总驻留周期 (Cycle Time) 并生成单实体明细输出记录。
       </p>
+
+      <div className="pt-2 border-t border-slate-100 space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-medium text-slate-700">
+            最近输出实体明细 ({recentNodeRecords.length})
+          </span>
+          {onOpenEntityRecords && (
+            <button
+              type="button"
+              onClick={onOpenEntityRecords}
+              className="text-[11px] font-medium text-blue-600 hover:text-blue-800 cursor-pointer"
+            >
+              查看完整 Output 表 →
+            </button>
+          )}
+        </div>
+        {recentNodeRecords.length === 0 ? (
+          <p className="text-[11px] text-slate-400">运行仿真后，此处显示最新完工离开的实体明细。</p>
+        ) : (
+          <div className="space-y-1.5">
+            {recentNodeRecords.map((rec) => (
+              <div
+                key={rec.id}
+                className="p-2 rounded border border-slate-200 bg-slate-50/70 text-[11px] space-y-0.5"
+              >
+                <div className="flex items-center justify-between font-mono">
+                  <span className="font-semibold text-slate-800">
+                    #{rec.id} {rec.entityType}
+                  </span>
+                  <span className="text-emerald-700">
+                    周期 {rec.cycleTime.toFixed(2)} {timeUnit}
+                  </span>
+                </div>
+                <div className="text-[10px] font-mono text-slate-500">
+                  等待 {rec.waitTime.toFixed(2)} · 服务 {rec.serviceTime.toFixed(2)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -2659,11 +3088,19 @@ function VariableInspectorSection({
                     <select
                       aria-label={`变量运算 ${idx + 1}`}
                       value={rule.operator}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const op = e.target.value as VariableRule['operator'];
                         updateRule({
-                          operator: e.target.value as VariableRule['operator'],
-                        })
-                      }
+                          operator: op,
+                          empirical:
+                            op === 'empirical'
+                              ? rule.empirical ?? {
+                                  mode: 'sequence-loop',
+                                  values: [10, 12, 15, 11, 14],
+                                }
+                              : rule.empirical,
+                        });
+                      }}
                       className="w-24 h-7 px-1 text-xs bg-white border border-slate-200 rounded"
                     >
                       <option value="add">累加 (+=)</option>
@@ -2671,6 +3108,7 @@ function VariableInspectorSection({
                       <option value="set">设为 (=)</option>
                       <option value="mul">倍乘 (*=)</option>
                       <option value="formula">公式 (=)</option>
+                      <option value="empirical">实测数据 (Import)</option>
                     </select>
                     <button
                       type="button"
@@ -2697,6 +3135,29 @@ function VariableInspectorSection({
                       {formulaErr && (
                         <p className="text-[10px] text-rose-600">{formulaErr}</p>
                       )}
+                    </div>
+                  ) : rule.operator === 'empirical' ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-500">实测写入方式</span>
+                        <select
+                          aria-label={`实测写入方式 ${idx + 1}`}
+                          value={rule.empiricalOp ?? 'set'}
+                          onChange={(e) =>
+                            updateRule({ empiricalOp: e.target.value as 'set' | 'add' })
+                          }
+                          className="h-6 px-1.5 text-[10px] bg-white border border-slate-200 rounded"
+                        >
+                          <option value="set">设为 (=)</option>
+                          <option value="add">累加 (+=)</option>
+                        </select>
+                      </div>
+                      <EmpiricalDataEditor
+                        idPrefix={`var-emp-${rule.id}`}
+                        label={`${rule.variableName || '变量'} 实测序列`}
+                        value={rule.empirical}
+                        onChange={(empirical) => updateRule({ empirical })}
+                      />
                     </div>
                   ) : (
                     <div className="flex items-center gap-2">
@@ -2870,16 +3331,21 @@ function CustomInspectorSection({
     const scope = new Set<string>(knownFormulaVars);
     return cfg.statements.map((st) => {
       const scopeList = Array.from(scope);
-      const err = validateSafeFormula(st.expression, scopeList, {
-        allowUnknownAttr: true,
-      });
+      const isEmp = st.mode === 'empirical';
+      const err = isEmp
+        ? null
+        : validateSafeFormula(st.expression, scopeList, {
+            allowUnknownAttr: true,
+          });
 
       const missingGlobals = new Set<string>();
-      const refs = extractReferencedIdentifiers(st.expression);
-      for (const id of refs) {
-        if (id.startsWith('attr.') || id.startsWith('attr_')) continue;
-        if (!scope.has(id)) {
-          missingGlobals.add(id);
+      if (!isEmp) {
+        const refs = extractReferencedIdentifiers(st.expression);
+        for (const id of refs) {
+          if (id.startsWith('attr.') || id.startsWith('attr_')) continue;
+          if (!scope.has(id)) {
+            missingGlobals.add(id);
+          }
         }
       }
       if (
@@ -2910,26 +3376,30 @@ function CustomInspectorSection({
       ? statementEvaluations[statementEvaluations.length - 1].scopeAfter
       : knownFormulaVars;
 
-  const delayErr = cfg.delayExpression.trim()
-    ? validateSafeFormula(cfg.delayExpression, finalScopeVars, {
-        allowUnknownAttr: true,
-      })
-    : null;
+  const isDelayEmp = cfg.delayMode === 'empirical';
+  const delayErr =
+    !isDelayEmp && cfg.delayExpression.trim()
+      ? validateSafeFormula(cfg.delayExpression, finalScopeVars, {
+          allowUnknownAttr: true,
+        })
+      : null;
 
-  const delayMissingGlobals = cfg.delayExpression.trim()
-    ? extractReferencedIdentifiers(cfg.delayExpression).filter(
-        (id) =>
-          !id.startsWith('attr.') &&
-          !id.startsWith('attr_') &&
-          !finalScopeVars.includes(id)
-      )
-    : [];
+  const delayMissingGlobals =
+    !isDelayEmp && cfg.delayExpression.trim()
+      ? extractReferencedIdentifiers(cfg.delayExpression).filter(
+          (id) =>
+            !id.startsWith('attr.') &&
+            !id.startsWith('attr_') &&
+            !finalScopeVars.includes(id)
+        )
+      : [];
 
   const addStatement = () => {
     const nextStmt: CustomStatement = {
       id: `cs-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       targetType: 'attribute',
       targetKey: 'score',
+      mode: 'formula',
       expression: 'attr.priority * 10 + cycleTime',
     };
     updateCfg({ statements: [...cfg.statements, nextStmt] });
@@ -2961,23 +3431,52 @@ function CustomInspectorSection({
     }
     const outputs: Array<{ target: string; value: string; error?: boolean }> = [];
     for (const st of cfg.statements) {
+      const key = st.targetKey.trim();
+      const displayTarget = st.targetType === 'attribute' ? `attr.${key}` : key;
+      const effType =
+        st.numberType ??
+        (st.targetType === 'variable'
+          ? variables.find((v) => v.name === key)?.numberType
+          : undefined);
+      if (st.mode === 'empirical') {
+        const vals = st.empirical?.values ?? [];
+        const previewNum = vals[0] ?? 0;
+        const formatted =
+          effType === 'integer' ? Math.round(previewNum) : Number(previewNum.toFixed(2));
+        if (key) {
+          if (st.targetType === 'attribute') {
+            ctx[`attr.${key}`] = formatted;
+            ctx[`attr_${key}`] = formatted;
+            ctx[key] = formatted;
+          } else {
+            ctx[key] = formatted;
+          }
+        }
+        outputs.push({
+          target: displayTarget,
+          value: `${formatted} (实测首条, 共${vals.length}条)`,
+        });
+        continue;
+      }
       try {
         const val = evaluateSafeFormula(st.expression, ctx, {
           allowUnknownAttr: true,
         });
-        const key = st.targetKey.trim();
-        const displayTarget =
-          st.targetType === 'attribute' ? `attr.${key}` : key;
+        const formatted =
+          effType === 'integer' ? Math.round(val) : Number(val.toFixed(2));
         if (key) {
           if (st.targetType === 'attribute') {
-            ctx[`attr.${key}`] = val;
-            ctx[`attr_${key}`] = val;
-            ctx[key] = val;
+            ctx[`attr.${key}`] = formatted;
+            ctx[`attr_${key}`] = formatted;
+            ctx[key] = formatted;
           } else {
-            ctx[key] = val;
+            ctx[key] = formatted;
           }
         }
-        outputs.push({ target: displayTarget, value: val.toFixed(2) });
+        outputs.push({
+          target: displayTarget,
+          value: effType === 'integer' ? String(formatted) : val.toFixed(2),
+        });
       } catch (err) {
         outputs.push({
           target: `${st.targetType === 'attribute' ? 'attr.' : ''}${st.targetKey}`,
@@ -2988,7 +3487,13 @@ function CustomInspectorSection({
     }
     let delayText: string | null = null;
     let delayIsError = false;
-    if (cfg.delayExpression.trim()) {
+    if (isDelayEmp) {
+      const vals = cfg.delayEmpirical?.values ?? [];
+      delayText =
+        vals.length > 0
+          ? `${vals[0].toFixed(2)} ${timeUnit} (实测首条, 共${vals.length}条)`
+          : '未导入数据';
+    } else if (cfg.delayExpression.trim()) {
       try {
         delayText = `${Math.max(
           0,
@@ -3165,6 +3670,19 @@ function CustomInspectorSection({
                       placeholder="目标名"
                       className="flex-1 min-w-0 h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded"
                     />
+                    <select
+                      aria-label={`语句 ${idx + 1} 数值属性`}
+                      value={st.numberType === 'integer' ? 'integer' : 'decimal'}
+                      onChange={(e) =>
+                        patchStmt({
+                          numberType: e.target.value as NumberType,
+                        })
+                      }
+                      className="h-7 px-1 text-[10px] bg-white border border-slate-200 rounded shrink-0"
+                    >
+                      <option value="decimal">小数</option>
+                      <option value="integer">整数</option>
+                    </select>
                     <button
                       type="button"
                       aria-label={`删除语句 ${idx + 1}`}
@@ -3178,20 +3696,65 @@ function CustomInspectorSection({
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-mono text-slate-400">=</span>
-                    <input
-                      type="text"
-                      aria-label={`语句 ${idx + 1} 表达式`}
-                      value={st.expression}
-                      onChange={(e) => patchStmt({ expression: e.target.value })}
-                      placeholder="例如: if(cycleTime > 15, 2, 1)"
-                      className={`flex-1 h-7 px-2 text-xs font-mono bg-white border rounded ${
-                        stmtErr ? 'border-rose-400' : 'border-slate-200'
-                      }`}
-                    />
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="inline-flex bg-slate-100 p-0.5 rounded">
+                      <button
+                        type="button"
+                        onClick={() => patchStmt({ mode: 'formula' })}
+                        className={`px-1.5 py-0.5 text-[10px] rounded cursor-pointer ${
+                          st.mode !== 'empirical'
+                            ? 'bg-white text-slate-900 shadow-2xs font-medium'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        公式表达式
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          patchStmt({
+                            mode: 'empirical',
+                            empirical: st.empirical ?? {
+                              mode: 'sequence-loop',
+                              values: [1, 2, 1.5, 3, 2],
+                            },
+                          })
+                        }
+                        className={`px-1.5 py-0.5 text-[10px] rounded cursor-pointer ${
+                          st.mode === 'empirical'
+                            ? 'bg-white text-blue-700 shadow-2xs font-medium'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        导入实测数据
+                      </button>
+                    </div>
                   </div>
-                  {stmtErr && <p className="text-[10px] text-rose-600">{stmtErr}</p>}
+                  {st.mode === 'empirical' ? (
+                    <EmpiricalDataEditor
+                      idPrefix={`custom-stmt-emp-${st.id}`}
+                      label={`${st.targetKey || '目标'} 实测值序列`}
+                      value={st.empirical}
+                      onChange={(empirical) => patchStmt({ empirical })}
+                    />
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-mono text-slate-400">=</span>
+                        <input
+                          type="text"
+                          aria-label={`语句 ${idx + 1} 表达式`}
+                          value={st.expression}
+                          onChange={(e) => patchStmt({ expression: e.target.value })}
+                          placeholder="例如: if(cycleTime > 15, 2, 1)"
+                          className={`flex-1 h-7 px-2 text-xs font-mono bg-white border rounded ${
+                            stmtErr ? 'border-rose-400' : 'border-slate-200'
+                          }`}
+                        />
+                      </div>
+                      {stmtErr && <p className="text-[10px] text-rose-600">{stmtErr}</p>}
+                    </>
+                  )}
                   {onUpdateVariables && missingVars.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-0.5">
                       {missingVars.map((mv) => (
@@ -3214,37 +3777,83 @@ function CustomInspectorSection({
       </div>
 
       {/* Optional Dynamic Delay Expression */}
-      <div className="pt-3 border-t border-slate-100 space-y-1.5">
-        <label
-          htmlFor="custom-delay-expr"
-          className="block text-xs font-medium text-slate-600"
-        >
-          动态耗时表达式 (可选，单位 {timeUnit})
-        </label>
-        <input
-          id="custom-delay-expr"
-          type="text"
-          value={cfg.delayExpression}
-          onChange={(e) => updateCfg({ delayExpression: e.target.value })}
-          placeholder="留空为 0 耗时；如: 1 + 0.5 * batchSize"
-          className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
-            delayErr ? 'border-rose-400' : 'border-slate-200'
-          }`}
-        />
-        {delayErr && <p className="text-[10px] text-rose-600">{delayErr}</p>}
-        {onUpdateVariables && delayMissingGlobals.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {delayMissingGlobals.map((mv) => (
-              <button
-                key={mv}
-                type="button"
-                onClick={() => quickRegisterGlobalVar(mv)}
-                className="text-[11px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
-              >
-                + 将 “{mv}” 注册为全局变量
-              </button>
-            ))}
+      <div className="pt-3 border-t border-slate-100 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <label
+            htmlFor="custom-delay-expr"
+            className="text-xs font-medium text-slate-600"
+          >
+            函数执行延时 ({timeUnit})
+          </label>
+          <div className="inline-flex bg-slate-100 p-0.5 rounded">
+            <button
+              type="button"
+              onClick={() => updateCfg({ delayMode: 'formula' })}
+              className={`px-1.5 py-0.5 text-[10px] rounded cursor-pointer ${
+                !isDelayEmp
+                  ? 'bg-white text-slate-900 shadow-2xs font-medium'
+                  : 'text-slate-600'
+              }`}
+            >
+              公式
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateCfg({
+                  delayMode: 'empirical',
+                  delayEmpirical: cfg.delayEmpirical ?? {
+                    mode: 'random-sample',
+                    values: [1.2, 2.0, 1.5, 2.4, 1.8],
+                  },
+                })
+              }
+              className={`px-1.5 py-0.5 text-[10px] rounded cursor-pointer ${
+                isDelayEmp
+                  ? 'bg-white text-blue-700 shadow-2xs font-medium'
+                  : 'text-slate-600'
+              }`}
+            >
+              实测数据
+            </button>
           </div>
+        </div>
+        {isDelayEmp ? (
+          <EmpiricalDataEditor
+            idPrefix={`custom-delay-emp-${node.id}`}
+            label="实测延时序列"
+            unit={timeUnit}
+            value={cfg.delayEmpirical}
+            onChange={(delayEmpirical) => updateCfg({ delayEmpirical })}
+          />
+        ) : (
+          <>
+            <input
+              id="custom-delay-expr"
+              type="text"
+              value={cfg.delayExpression}
+              onChange={(e) => updateCfg({ delayExpression: e.target.value })}
+              placeholder="留空为 0 耗时；如: 1 + 0.5 * batchSize"
+              className={`w-full h-8 px-2.5 text-xs font-mono border rounded-md ${
+                delayErr ? 'border-rose-400' : 'border-slate-200'
+              }`}
+            />
+            {delayErr && <p className="text-[10px] text-rose-600">{delayErr}</p>}
+            {onUpdateVariables && delayMissingGlobals.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {delayMissingGlobals.map((mv) => (
+                  <button
+                    key={mv}
+                    type="button"
+                    onClick={() => quickRegisterGlobalVar(mv)}
+                    className="text-[11px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                  >
+                    + 将 “{mv}” 注册为全局变量
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
 

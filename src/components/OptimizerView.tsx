@@ -19,6 +19,7 @@ import {
   evaluateModelMetrics,
   getVariableDomainValues,
   isCandidateBetter,
+  isDecisionVarInteger,
   listAvailableVariables,
   METRIC_CATALOG,
   METRIC_MAP,
@@ -35,7 +36,7 @@ import {
   type OptimizationStepper,
   type SearchStrategy,
 } from '../sim/optimizer';
-import type { GlobalVariableDef, SimModel } from '../sim/types';
+import type { GlobalVariableDef, NumberType, SimModel } from '../sim/types';
 
 interface OptimizerViewProps {
   model: SimModel;
@@ -497,6 +498,8 @@ export function OptimizerView({
       kind: found.kind,
       targetId: found.targetId,
       label: found.label,
+      numberType: found.numberType,
+      ...(found.integerLocked ? { integerLocked: true } : {}),
       currentValue: found.currentValue,
       min: found.defaultMin,
       max: found.defaultMax,
@@ -1015,7 +1018,7 @@ export function OptimizerView({
                         key={`${opt.kind}:${opt.targetId}`}
                         value={`${opt.kind}:${opt.targetId}`}
                       >
-                        {opt.label} (当前 {opt.currentValue} {opt.unit})
+                        {opt.label} [{opt.numberType === 'integer' ? '整数' : '小数'}] (当前 {opt.currentValue} {opt.unit})
                       </option>
                     ))}
                   </select>
@@ -1039,6 +1042,25 @@ export function OptimizerView({
                 <div className="space-y-2">
                   {config.variables.map((v) => {
                     const count = getVariableDomainValues(v).length;
+                    const isInt = isDecisionVarInteger(v);
+                    const handleNumTypeChange = (nextType: NumberType) => {
+                      if (v.integerLocked) return;
+                      if (nextType === 'integer') {
+                        const nextMin = Math.round(v.min);
+                        const nextMax = Math.max(nextMin, Math.round(v.max));
+                        const nextStep = Math.max(1, Math.round(v.step || 1));
+                        updateVariable(v.id, {
+                          numberType: 'integer',
+                          min: nextMin,
+                          max: nextMax,
+                          step: nextStep,
+                        });
+                      } else {
+                        updateVariable(v.id, {
+                          numberType: 'decimal',
+                        });
+                      }
+                    };
                     return (
                       <div
                         key={v.id}
@@ -1064,7 +1086,7 @@ export function OptimizerView({
                           </label>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                              当前 {v.currentValue} {v.unit} · {count} 档
+                              当前 {isInt ? Math.round(v.currentValue) : v.currentValue} {v.unit} · {count} 档
                             </span>
                             <button
                               type="button"
@@ -1077,7 +1099,33 @@ export function OptimizerView({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
+                        <div className="grid grid-cols-4 gap-1.5">
+                          <div>
+                            <label
+                              htmlFor={`${v.id}-numtype`}
+                              className="block text-[10px] text-slate-500 mb-0.5"
+                            >
+                              数值属性
+                            </label>
+                            <select
+                              id={`${v.id}-numtype`}
+                              aria-label={`${v.label} 数值属性`}
+                              disabled={Boolean(v.integerLocked)}
+                              title={
+                                v.integerLocked
+                                  ? '数量/批量类参数固定为整数'
+                                  : '选择参数为整数或小数'
+                              }
+                              value={isInt ? 'integer' : 'decimal'}
+                              onChange={(e) =>
+                                handleNumTypeChange(e.target.value as NumberType)
+                              }
+                              className="w-full h-7 px-1 text-[11px] bg-white disabled:bg-slate-100 disabled:text-slate-500 border border-slate-200 rounded focus:outline-none focus:border-blue-500"
+                            >
+                              <option value="integer">整数</option>
+                              <option value="decimal">小数</option>
+                            </select>
+                          </div>
                           <div>
                             <label
                               htmlFor={`${v.id}-min`}
@@ -1088,13 +1136,14 @@ export function OptimizerView({
                             <input
                               id={`${v.id}-min`}
                               type="number"
-                              step="any"
+                              step={isInt ? 1 : 'any'}
                               value={v.min}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
                                 updateVariable(v.id, {
-                                  min: Number(e.target.value),
-                                })
-                              }
+                                  min: isInt ? Math.round(val) : val,
+                                });
+                              }}
                               className="w-full h-7 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
                             />
                           </div>
@@ -1108,13 +1157,14 @@ export function OptimizerView({
                             <input
                               id={`${v.id}-max`}
                               type="number"
-                              step="any"
+                              step={isInt ? 1 : 'any'}
                               value={v.max}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
                                 updateVariable(v.id, {
-                                  max: Number(e.target.value),
-                                })
-                              }
+                                  max: isInt ? Math.round(val) : val,
+                                });
+                              }}
                               className="w-full h-7 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
                             />
                           </div>
@@ -1128,14 +1178,17 @@ export function OptimizerView({
                             <input
                               id={`${v.id}-step`}
                               type="number"
-                              min={0.05}
-                              step="any"
+                              min={isInt ? 1 : 0.01}
+                              step={isInt ? 1 : 'any'}
                               value={v.step}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
                                 updateVariable(v.id, {
-                                  step: Math.max(0.05, Number(e.target.value)),
-                                })
-                              }
+                                  step: isInt
+                                    ? Math.max(1, Math.round(val || 1))
+                                    : Math.max(0.01, val),
+                                });
+                              }}
                               className="w-full h-7 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
                             />
                           </div>

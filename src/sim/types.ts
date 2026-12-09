@@ -29,8 +29,11 @@ export interface EmpiricalDataConfig {
   sourceUnit?: string;
 }
 
+export type NumberType = 'integer' | 'decimal';
+
 export interface DistributionConfig {
   type: DistributionType;
+  numberType?: NumberType;
   value?: number; // constant
   mean?: number; // exponential, normal
   stdDev?: number; // normal
@@ -46,10 +49,12 @@ export type AttributeValue = number | string;
 export interface AttributeInit {
   id: string;
   key: string;
-  valueType: 'number' | 'string' | 'distribution' | 'formula';
+  valueType: 'number' | 'string' | 'distribution' | 'formula' | 'empirical';
+  numberType?: NumberType;
   value?: AttributeValue;
   dist?: DistributionConfig;
   expression?: string;
+  empirical?: EmpiricalDataConfig;
 }
 
 export type ProcessAction =
@@ -73,11 +78,13 @@ export interface AssignmentRule {
   id: string;
   target: 'attribute' | 'entityType' | 'entityColor';
   key: string;
-  operator: 'set' | 'add' | 'sub' | 'mul' | 'sample' | 'formula';
+  operator: 'set' | 'add' | 'sub' | 'mul' | 'sample' | 'formula' | 'empirical';
   valueType: 'number' | 'string';
+  numberType?: NumberType;
   value: AttributeValue;
   dist?: DistributionConfig;
   expression?: string;
+  empirical?: EmpiricalDataConfig;
 }
 
 export type DecideComparator = '==' | '!=' | '>' | '>=' | '<' | '<=';
@@ -119,9 +126,10 @@ export interface DecideConfig {
 export interface BatchConfig {
   batchSize: number;
   batchType: 'temporary' | 'permanent';
-  rule: 'any' | 'by-attribute' | 'formula';
+  rule: 'any' | 'by-attribute' | 'formula' | 'empirical';
   matchAttribute: string;
   matchFormula?: string;
+  matchEmpirical?: EmpiricalDataConfig;
   attributeRule: 'first' | 'last' | 'sum';
   representativeType: string;
   representativeColor: string;
@@ -130,7 +138,9 @@ export interface BatchConfig {
 export interface DisbatchConfig {
   mode: 'split-batch' | 'duplicate';
   duplicateCount: number;
+  duplicateMode?: 'count' | 'formula' | 'empirical';
   duplicateFormula?: string;
+  duplicateEmpirical?: EmpiricalDataConfig;
   inheritBatchAttributes: boolean;
 }
 
@@ -140,7 +150,8 @@ export type HoldMode =
   | 'queue-threshold'
   | 'wip-below'
   | 'clock-interval'
-  | 'formula';
+  | 'formula'
+  | 'empirical';
 
 export interface HoldConfig {
   mode: HoldMode;
@@ -151,6 +162,7 @@ export interface HoldConfig {
   interval: number; // for clock-interval
   releaseLimit: number; // max entities released per trigger (0 = all)
   releaseFormula?: string;
+  releaseEmpirical?: EmpiricalDataConfig;
 }
 
 export interface PickupConfig {
@@ -159,15 +171,19 @@ export interface PickupConfig {
   pickupMode: 'batch-into-carrier' | 'release-together';
   loadCountAttribute: string;
   dwellTime: number; // loading delay per visit
+  dwellMode?: 'fixed' | 'formula' | 'empirical';
   dwellFormula?: string;
+  dwellEmpirical?: EmpiricalDataConfig;
 }
 
 export interface VariableRule {
   id: string;
   variableName: string; // matches GlobalVariableDef.name
-  operator: 'set' | 'add' | 'sub' | 'mul' | 'formula';
+  operator: 'set' | 'add' | 'sub' | 'mul' | 'formula' | 'empirical';
   value: number;
   expression?: string;
+  empirical?: EmpiricalDataConfig;
+  empiricalOp?: 'set' | 'add';
 }
 
 export interface VariableConfig {
@@ -178,13 +194,18 @@ export interface CustomStatement {
   id: string;
   targetType: 'attribute' | 'variable';
   targetKey: string;
+  numberType?: NumberType;
+  mode?: 'formula' | 'empirical';
   expression: string;
+  empirical?: EmpiricalDataConfig;
 }
 
 export interface CustomConfig {
   functionName: string;
   description: string;
+  delayMode?: 'formula' | 'empirical';
   delayExpression: string; // e.g. "0" or "max(0.5, 2 + attr.priority * 0.2)"
+  delayEmpirical?: EmpiricalDataConfig;
   statements: CustomStatement[];
 }
 
@@ -201,6 +222,7 @@ export interface GlobalVariableDef {
   initialValue: number;
   unit: string;
   kind: 'parameter' | 'accumulator';
+  numberType?: NumberType;
   description?: string;
 }
 
@@ -319,6 +341,28 @@ export interface LiveMetricSeries {
   unit?: string;
 }
 
+export type ChartAxisFormat =
+  | 'auto'
+  | 'integer'
+  | 'decimal1'
+  | 'decimal2'
+  | 'percent'
+  | 'currency'
+  | 'clock';
+
+export interface ChartDisplayOptions {
+  width?: number;
+  height?: number;
+  xAxisFormat?: ChartAxisFormat;
+  yAxisFormat?: ChartAxisFormat;
+  xUnit?: string;
+  yUnit?: string;
+  yMin?: number | null;
+  yMax?: number | null;
+  xTicks?: number;
+  yTicks?: number;
+}
+
 export interface PinnedCanvasChart {
   id: string;
   title: string;
@@ -326,6 +370,7 @@ export interface PinnedCanvasChart {
   x: number;
   y: number;
   attachedNodeId?: string;
+  display?: ChartDisplayOptions;
 }
 
 export interface SimModel {
@@ -498,6 +543,23 @@ export interface TimeSeriesPoint {
   resourceUtils?: Record<string, number>;
 }
 
+export interface EntityRecord {
+  id: number;
+  entityType: string;
+  color: string;
+  status: 'disposed' | 'active';
+  createdAt: number;
+  disposedAt: number | null;
+  cycleTime: number;
+  waitTime: number;
+  serviceTime: number;
+  outputNodeId?: string;
+  outputNodeName?: string;
+  currentNodeName?: string;
+  visitedCount: number;
+  attributes: Record<string, AttributeValue>;
+}
+
 export interface SimSnapshot {
   clock: number;
   horizon: number;
@@ -516,6 +578,7 @@ export interface SimSnapshot {
   entityTypeStats: Record<string, EntityTypeStats>;
   variables: Record<string, number>;
   activeEntities: SimEntity[];
+  entityRecords?: EntityRecord[];
   recentTransits: ActiveTransit[];
   trace: TraceEntry[];
   timeSeries: TimeSeriesPoint[];

@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  History,
   Loader2,
   RotateCcw,
   Send,
   Sparkles,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -16,9 +18,58 @@ export interface CanvasChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  createdAt?: string;
   changeSummary?: string[];
   appliedModel?: boolean;
   issueCount?: number;
+}
+
+interface StoredChatThread {
+  modelId: string;
+  modelName: string;
+  updatedAt: string;
+  messages: CanvasChatMessage[];
+}
+
+const CHAT_HISTORY_KEY = 'flowsim_ai_chat_history_v1';
+
+const WELCOME_MESSAGE: CanvasChatMessage = {
+  id: 'welcome',
+  role: 'assistant',
+  text: '我是画布建模 AI 助手。你可以让我直接修改当前流程图（例如增删节点、调整分布与资源、切换仿真时长为 day、补充全局变量或排查报错）。对话历史会自动按模型保存。',
+};
+
+function loadChatStore(): Record<string, StoredChatThread> {
+  try {
+    const raw = localStorage.getItem(CHAT_HISTORY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, StoredChatThread>;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+function saveChatStore(store: Record<string, StoredChatThread>) {
+  try {
+    const entries = Object.entries(store)
+      .sort((a, b) => (b[1].updatedAt || '').localeCompare(a[1].updatedAt || ''))
+      .slice(0, 20);
+    localStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function getInitialMessagesForModel(modelId: string): CanvasChatMessage[] {
+  const store = loadChatStore();
+  const thread = store[modelId];
+  if (thread && Array.isArray(thread.messages) && thread.messages.length > 0) {
+    return thread.messages;
+  }
+  return [WELCOME_MESSAGE];
 }
 
 interface CanvasAIChatDrawerProps {
@@ -41,20 +92,54 @@ export function CanvasAIChatDrawer({
   onClose,
   onApplyModifiedModel,
 }: CanvasAIChatDrawerProps) {
-  const [messages, setMessages] = useState<CanvasChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: '我是画布建模 AI 助手。你可以让我直接修改当前流程图（例如增删节点、调整分布与资源、切换仿真时长为 day、补充全局变量或排查报错）。',
-    },
-  ]);
+  const [messages, setMessages] = useState<CanvasChatMessage[]>(() =>
+    getInitialMessagesForModel(currentModel.id)
+  );
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [undoModel, setUndoModel] = useState<SimModel | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [threadList, setThreadList] = useState<StoredChatThread[]>(() =>
+    Object.values(loadChatStore()).sort((a, b) =>
+      (b.updatedAt || '').localeCompare(a.updatedAt || '')
+    )
+  );
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const prevModelIdRef = useRef<string>(currentModel.id);
+
+  // Switch displayed history thread when active model changes
+  useEffect(() => {
+    if (prevModelIdRef.current !== currentModel.id) {
+      prevModelIdRef.current = currentModel.id;
+      setMessages(getInitialMessagesForModel(currentModel.id));
+      setUndoModel(null);
+      setHistoryOpen(false);
+      setError('');
+    }
+  }, [currentModel.id]);
+
+  // Persist current model's messages cleanly
+  useEffect(() => {
+    const store = loadChatStore();
+    const hasConversation = messages.some((m) => m.role === 'user');
+    if (hasConversation) {
+      store[currentModel.id] = {
+        modelId: currentModel.id,
+        modelName: currentModel.name,
+        updatedAt: new Date().toISOString(),
+        messages: messages.slice(-60),
+      };
+      saveChatStore(store);
+      setThreadList(
+        Object.values(store).sort((a, b) =>
+          (b.updatedAt || '').localeCompare(a.updatedAt || '')
+        )
+      );
+    }
+  }, [messages, currentModel.id, currentModel.name]);
 
   useEffect(() => {
     if (listRef.current) {
@@ -78,6 +163,7 @@ export function CanvasAIChatDrawer({
       id: `u-${Date.now()}`,
       role: 'user',
       text: prompt,
+      createdAt: new Date().toISOString(),
     };
     const nextMessages = [...messages, userMsg];
     setMessages(nextMessages);
@@ -131,6 +217,7 @@ export function CanvasAIChatDrawer({
           id: `a-${Date.now()}`,
           role: 'assistant',
           text: data.reply || '已完成处理。',
+          createdAt: new Date().toISOString(),
           changeSummary: data.changeSummary,
           appliedModel: Boolean(data.shouldModify && data.model),
           issueCount: errorIssues.length,
@@ -155,14 +242,37 @@ export function CanvasAIChatDrawer({
         id: `undo-${Date.now()}`,
         role: 'assistant',
         text: '已撤销上一次 AI 修改，画布恢复到修改前版本。',
+        createdAt: new Date().toISOString(),
       },
     ]);
   };
 
+  const handleClearCurrentChat = () => {
+    const store = loadChatStore();
+    delete store[currentModel.id];
+    saveChatStore(store);
+    setThreadList(
+      Object.values(store).sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      )
+    );
+    setMessages([WELCOME_MESSAGE]);
+    setError('');
+  };
+
+  const handleLoadThreadMessages = (thread: StoredChatThread) => {
+    setMessages(
+      thread.messages.length > 0 ? thread.messages : [WELCOME_MESSAGE]
+    );
+    setHistoryOpen(false);
+  };
+
+  const savedUserTurnsCount = messages.filter((m) => m.role === 'user').length;
+
   return (
     <aside
       aria-label="画布 AI 对话修改助手"
-      className="w-[348px] shrink-0 bg-white border-l border-slate-200 flex flex-col overflow-hidden z-30 shadow-lg"
+      className="w-[348px] shrink-0 bg-white border-l border-slate-200 flex flex-col overflow-hidden z-30 shadow-lg relative"
     >
       {/* Header */}
       <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2">
@@ -175,7 +285,7 @@ export function CanvasAIChatDrawer({
               AI 对话改模助手
             </h2>
             <p className="text-[10px] text-slate-500 truncate">
-              当前：{currentModel.name}
+              {currentModel.name} · {savedUserTurnsCount} 条提问已保存
             </p>
           </div>
         </div>
@@ -193,6 +303,28 @@ export function CanvasAIChatDrawer({
           )}
           <button
             type="button"
+            onClick={() => setHistoryOpen((v) => !v)}
+            title="查看历史对话记录"
+            className={`p-1.5 rounded cursor-pointer border ${
+              historyOpen
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'text-slate-500 hover:text-slate-900 border-transparent hover:bg-slate-200/70'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+          </button>
+          {savedUserTurnsCount > 0 && (
+            <button
+              type="button"
+              onClick={handleClearCurrentChat}
+              title="清空当前模型聊天记录"
+              className="p-1.5 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
             aria-label="关闭 AI 对话助手"
             onClick={onClose}
             className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
@@ -201,6 +333,63 @@ export function CanvasAIChatDrawer({
           </button>
         </div>
       </div>
+
+      {/* History Switcher Panel */}
+      {historyOpen && (
+        <div className="border-b border-slate-200 bg-white px-3 py-2.5 max-h-52 overflow-y-auto space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-800">
+            <span>历史 AI 改模会话 ({threadList.length})</span>
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(false)}
+              className="text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              收起
+            </button>
+          </div>
+          {threadList.length === 0 ? (
+            <p className="text-[11px] text-slate-400 py-2">
+              暂无跨模型历史对话记录。开始提问后会自动持久化。
+            </p>
+          ) : (
+            <div className="space-y-1">
+              {threadList.map((thread) => {
+                const userCount = thread.messages.filter((m) => m.role === 'user').length;
+                const lastUser = [...thread.messages]
+                  .reverse()
+                  .find((m) => m.role === 'user');
+                const isCurrent = thread.modelId === currentModel.id;
+                return (
+                  <button
+                    key={thread.modelId}
+                    type="button"
+                    onClick={() => handleLoadThreadMessages(thread)}
+                    className={`w-full text-left px-2 py-1.5 rounded border text-[11px] transition-colors cursor-pointer ${
+                      isCurrent
+                        ? 'bg-blue-50 border-blue-300 text-blue-900'
+                        : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium truncate">
+                        {thread.modelName || thread.modelId}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        {userCount} 轮
+                      </span>
+                    </div>
+                    {lastUser && (
+                      <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                        {lastUser.text}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Messages */}
       <div ref={listRef} className="flex-1 overflow-y-auto p-3 space-y-3 bg-slate-50/40">

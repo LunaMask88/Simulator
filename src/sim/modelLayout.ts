@@ -55,40 +55,43 @@ function sanitizeEmpirical(raw: unknown): {
 function sanitizeDist(raw: unknown, fallbackMean = 3): DistributionConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const type = String(obj.type ?? 'exponential');
+  const numberType = obj.numberType === 'integer' ? 'integer' : obj.numberType === 'decimal' ? 'decimal' : undefined;
+  const withNumType = (d: DistributionConfig): DistributionConfig =>
+    numberType ? { ...d, numberType } : d;
   if (type === 'formula') {
-    return {
+    return withNumType({
       type: 'formula',
       formula: String(obj.formula ?? String(fallbackMean)).slice(0, 300) || String(fallbackMean),
-    };
+    });
   }
   if (type === 'empirical') {
-    return {
+    return withNumType({
       type: 'empirical',
       empirical: sanitizeEmpirical(obj.empirical),
-    };
+    });
   }
   if (type === 'constant') {
     const val = Number(obj.value ?? obj.mean ?? fallbackMean);
-    return { type: 'constant', value: Math.max(0.1, Number.isFinite(val) ? val : fallbackMean) };
+    return withNumType({ type: 'constant', value: Math.max(0.1, Number.isFinite(val) ? val : fallbackMean) });
   }
   if (type === 'uniform') {
     const lo = Math.max(0.1, Number(obj.min ?? fallbackMean * 0.7) || 1);
     const hi = Math.max(lo + 0.1, Number(obj.max ?? fallbackMean * 1.3) || lo + 1);
-    return { type: 'uniform', min: lo, max: hi };
+    return withNumType({ type: 'uniform', min: lo, max: hi });
   }
   if (type === 'normal') {
     const mean = Math.max(0.1, Number(obj.mean ?? fallbackMean) || fallbackMean);
     const sd = Math.max(0.05, Number(obj.stdDev ?? mean * 0.2) || 0.5);
-    return { type: 'normal', mean, stdDev: sd };
+    return withNumType({ type: 'normal', mean, stdDev: sd });
   }
   if (type === 'triangular') {
     const min = Math.max(0.1, Number(obj.min ?? fallbackMean * 0.65) || 1);
     const mode = Math.max(min, Number(obj.mode ?? fallbackMean) || min + 1);
     const max = Math.max(mode + 0.1, Number(obj.max ?? fallbackMean * 1.45) || mode + 1);
-    return { type: 'triangular', min, mode, max };
+    return withNumType({ type: 'triangular', min, mode, max });
   }
   const mean = Math.max(0.1, Number(obj.mean ?? obj.value ?? fallbackMean) || fallbackMean);
-  return { type: 'exponential', mean };
+  return withNumType({ type: 'exponential', mean });
 }
 
 function sanitizeIdentifier(raw: string, fallback: string): string {
@@ -265,13 +268,17 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
   const variables: GlobalVariableDef[] = rawVars.slice(0, 16).map((v, idx) => {
     const vo = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
     const safeName = sanitizeIdentifier(String(vo.name ?? `var${idx + 1}`), `var${idx + 1}`);
+    const numberType =
+      vo.numberType === 'integer' ? 'integer' : vo.numberType === 'decimal' ? 'decimal' : undefined;
+    const rawInit = Number.isFinite(Number(vo.initialValue)) ? Number(vo.initialValue) : 0;
     return {
       id: String(vo.id ?? `gv-${idx + 1}`).trim() || `gv-${idx + 1}`,
       name: safeName,
       label: String(vo.label ?? safeName).trim().slice(0, 32),
-      initialValue: Number.isFinite(Number(vo.initialValue)) ? Number(vo.initialValue) : 0,
+      initialValue: numberType === 'integer' ? Math.round(rawInit) : rawInit,
       unit: String(vo.unit ?? '').trim().slice(0, 12),
       kind: vo.kind === 'parameter' ? 'parameter' : 'accumulator',
+      ...(numberType ? { numberType } : {}),
       description: vo.description ? String(vo.description).slice(0, 120) : undefined,
     };
   });
@@ -337,20 +344,29 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                   const vType =
                     ao.valueType === 'string' ||
                     ao.valueType === 'distribution' ||
-                    ao.valueType === 'formula'
+                    ao.valueType === 'formula' ||
+                    ao.valueType === 'empirical'
                       ? ao.valueType
                       : 'number';
+                  const numType =
+                    ao.numberType === 'integer' ? 'integer' : ao.numberType === 'decimal' ? 'decimal' : undefined;
+                  const rawNum = Number(ao.value ?? 1) || 0;
                   return {
                     id: String(ao.id ?? `ia-${i}-${ai}`),
                     key: sanitizeIdentifier(String(ao.key ?? 'priority'), 'attr'),
                     valueType: vType,
+                    ...(numType && vType !== 'string' ? { numberType: numType } : {}),
                     value:
                       vType === 'number'
-                        ? Number(ao.value ?? 1) || 0
+                        ? numType === 'integer'
+                          ? Math.round(rawNum)
+                          : rawNum
                         : String(ao.value ?? ''),
                     dist: vType === 'distribution' ? sanitizeDist(ao.dist, 2) : undefined,
                     expression:
                       vType === 'formula' ? String(ao.expression ?? '1').slice(0, 200) : undefined,
+                    empirical:
+                      vType === 'empirical' ? sanitizeEmpirical(ao.empirical) : undefined,
                   };
                 })
               : [{ id: `ia-${i}-0`, key: 'priority', valueType: 'number', value: 1 }],
@@ -424,24 +440,33 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                     op === 'sub' ||
                     op === 'mul' ||
                     op === 'sample' ||
-                    op === 'formula'
+                    op === 'formula' ||
+                    op === 'empirical'
                       ? op
                       : 'set';
+                  const numType =
+                    ao.numberType === 'integer' ? 'integer' : ao.numberType === 'decimal' ? 'decimal' : undefined;
+                  const rawNum = Number(ao.value ?? 1) || 0;
                   return {
                     id: String(ao.id ?? `as-${i}-${ai}`),
                     target,
                     key: String(ao.key ?? 'priority'),
                     operator,
                     valueType: ao.valueType === 'string' ? 'string' : 'number',
+                    ...(numType ? { numberType: numType } : {}),
                     value:
                       ao.valueType === 'string'
                         ? String(ao.value ?? '')
-                        : Number(ao.value ?? 1) || 0,
+                        : numType === 'integer'
+                        ? Math.round(rawNum)
+                        : rawNum,
                     dist: operator === 'sample' ? sanitizeDist(ao.dist, 2) : undefined,
                     expression:
                       operator === 'formula'
                         ? String(ao.expression ?? '1').slice(0, 200)
                         : undefined,
+                    empirical:
+                      operator === 'empirical' ? sanitizeEmpirical(ao.empirical) : undefined,
                   };
                 })
               : [],
@@ -497,12 +522,18 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
             batchSize: Math.max(2, Math.min(50, Math.round(Number(cfg.batchSize ?? 4) || 4))),
             batchType: cfg.batchType === 'permanent' ? 'permanent' : 'temporary',
             rule:
-              cfg.rule === 'by-attribute' || cfg.rule === 'formula' ? cfg.rule : 'any',
+              cfg.rule === 'by-attribute' ||
+              cfg.rule === 'formula' ||
+              cfg.rule === 'empirical'
+                ? cfg.rule
+                : 'any',
             matchAttribute: String(cfg.matchAttribute ?? ''),
             matchFormula:
               cfg.rule === 'formula'
                 ? String(cfg.matchFormula ?? 'attr.priority').slice(0, 200)
                 : undefined,
+            matchEmpirical:
+              cfg.rule === 'empirical' ? sanitizeEmpirical(cfg.matchEmpirical) : undefined,
             attributeRule:
               cfg.attributeRule === 'last' || cfg.attributeRule === 'sum'
                 ? cfg.attributeRule
@@ -513,7 +544,13 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
         });
         break;
 
-      case 'disbatch':
+      case 'disbatch': {
+        const dupMode =
+          cfg.duplicateMode === 'empirical'
+            ? 'empirical'
+            : cfg.duplicateMode === 'formula' || Boolean(cfg.duplicateFormula)
+            ? 'formula'
+            : 'count';
         nodes.push({
           id,
           type: 'disbatch',
@@ -523,14 +560,18 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           config: {
             mode: cfg.mode === 'duplicate' ? 'duplicate' : 'split-batch',
             duplicateCount: Math.max(1, Math.min(10, Math.round(Number(cfg.duplicateCount ?? 1) || 1))),
+            duplicateMode: dupMode,
             duplicateFormula:
               typeof cfg.duplicateFormula === 'string'
                 ? cfg.duplicateFormula.slice(0, 160)
                 : undefined,
+            duplicateEmpirical:
+              dupMode === 'empirical' ? sanitizeEmpirical(cfg.duplicateEmpirical) : undefined,
             inheritBatchAttributes: Boolean(cfg.inheritBatchAttributes),
           },
         });
         break;
+      }
 
       case 'hold': {
         const mode = String(cfg.mode ?? 'wait-for-pickup');
@@ -539,7 +580,8 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           mode === 'queue-threshold' ||
           mode === 'wip-below' ||
           mode === 'clock-interval' ||
-          mode === 'formula'
+          mode === 'formula' ||
+          mode === 'empirical'
             ? mode
             : 'wait-for-pickup';
         const qd = String(cfg.queueDiscipline ?? 'fifo');
@@ -564,12 +606,20 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
               validMode === 'formula'
                 ? String(cfg.releaseFormula ?? 'queueLen >= 3').slice(0, 200)
                 : undefined,
+            releaseEmpirical:
+              validMode === 'empirical' ? sanitizeEmpirical(cfg.releaseEmpirical) : undefined,
           },
         });
         break;
       }
 
-      case 'pickup':
+      case 'pickup': {
+        const dMode =
+          cfg.dwellMode === 'empirical'
+            ? 'empirical'
+            : cfg.dwellMode === 'formula' || Boolean(cfg.dwellFormula)
+            ? 'formula'
+            : 'fixed';
         nodes.push({
           id,
           type: 'pickup',
@@ -585,13 +635,17 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                 : 'batch-into-carrier',
             loadCountAttribute: String(cfg.loadCountAttribute ?? 'loadCount'),
             dwellTime: Math.max(0, Number(cfg.dwellTime ?? 1) || 0),
+            dwellMode: dMode,
             dwellFormula:
               typeof cfg.dwellFormula === 'string'
                 ? cfg.dwellFormula.slice(0, 160)
                 : undefined,
+            dwellEmpirical:
+              dMode === 'empirical' ? sanitizeEmpirical(cfg.dwellEmpirical) : undefined,
           },
         });
         break;
+      }
 
       case 'variable':
         nodes.push({
@@ -606,7 +660,11 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                   const ro = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>;
                   const op = String(ro.operator ?? 'add');
                   const operator =
-                    op === 'set' || op === 'sub' || op === 'mul' || op === 'formula'
+                    op === 'set' ||
+                    op === 'sub' ||
+                    op === 'mul' ||
+                    op === 'formula' ||
+                    op === 'empirical'
                       ? op
                       : 'add';
                   return {
@@ -618,6 +676,9 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
                     operator,
                     value: Number.isFinite(Number(ro.value)) ? Number(ro.value) : 1,
                     expression: ro.expression ? String(ro.expression).slice(0, 200) : undefined,
+                    empirical:
+                      operator === 'empirical' ? sanitizeEmpirical(ro.empirical) : undefined,
+                    empiricalOp: ro.empiricalOp === 'add' ? 'add' : 'set',
                   };
                 })
               : [],
@@ -625,7 +686,8 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
         });
         break;
 
-      case 'custom':
+      case 'custom': {
+        const delayMode = cfg.delayMode === 'empirical' ? 'empirical' : 'formula';
         nodes.push({
           id,
           type: 'custom',
@@ -635,21 +697,32 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
           config: {
             functionName: String(cfg.functionName ?? nodeName).slice(0, 48),
             description: String(cfg.description ?? '自定义业务逻辑函数').slice(0, 160),
+            delayMode,
             delayExpression: String(cfg.delayExpression ?? '0').slice(0, 160),
+            delayEmpirical:
+              delayMode === 'empirical' ? sanitizeEmpirical(cfg.delayEmpirical) : undefined,
             statements: Array.isArray(cfg.statements)
               ? cfg.statements.slice(0, 8).map((st, si) => {
                   const so = (st && typeof st === 'object' ? st : {}) as Record<string, unknown>;
+                  const numType =
+                    so.numberType === 'integer' ? 'integer' : so.numberType === 'decimal' ? 'decimal' : undefined;
+                  const stmtMode = so.mode === 'empirical' ? 'empirical' : 'formula';
                   return {
                     id: String(so.id ?? `cs-${i}-${si}`),
                     targetType: so.targetType === 'variable' ? 'variable' : 'attribute',
                     targetKey: sanitizeIdentifier(String(so.targetKey ?? 'score'), 'val'),
+                    ...(numType ? { numberType: numType } : {}),
+                    mode: stmtMode,
                     expression: String(so.expression ?? '1').slice(0, 200),
+                    empirical:
+                      stmtMode === 'empirical' ? sanitizeEmpirical(so.empirical) : undefined,
                   };
                 })
               : [],
           },
         });
         break;
+      }
 
       case 'output':
         nodes.push({

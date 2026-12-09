@@ -1,18 +1,34 @@
-import { Download, FastForward } from 'lucide-react';
-import type { ResourceDef, SimModel, SimSnapshot } from '../sim/types';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Download, FastForward, FileCode2, Search } from 'lucide-react';
+import { downloadModelHtml } from '../sim/exportHtml';
+import type { EntityRecord, ResourceDef, SimModel, SimSnapshot } from '../sim/types';
 
 interface AnalyticsViewProps {
   model: SimModel;
   snapshot: SimSnapshot;
   onRunToEnd: () => void;
+  focusEntityRecordsTrigger?: number;
 }
 
 export function AnalyticsView({
   model,
   snapshot,
   onRunToEnd,
+  focusEntityRecordsTrigger = 0,
 }: AnalyticsViewProps) {
   const unit = model.settings.timeUnit;
+  const entitySectionRef = useRef<HTMLDivElement | null>(null);
+  const [entityStatusFilter, setEntityStatusFilter] = useState<'all' | 'disposed' | 'active'>('all');
+  const [entityTypeFilter, setEntityTypeFilter] = useState<string>('all');
+  const [outputNodeFilter, setOutputNodeFilter] = useState<string>('all');
+  const [entitySearch, setEntitySearch] = useState('');
+  const [showAllEntities, setShowAllEntities] = useState(false);
+
+  useEffect(() => {
+    if (focusEntityRecordsTrigger > 0 && entitySectionRef.current) {
+      entitySectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [focusEntityRecordsTrigger]);
   const resourceDefs = new Map<string, ResourceDef>(
     model.resources.map((r) => [r.id, r])
   );
@@ -48,13 +64,94 @@ export function AnalyticsView({
         `${node.type},${node.name},Entries=${st.entries},Exits=${st.exits},AvgWait=${st.avgWaitTime.toFixed(3)},AvgQueue=${st.avgQueueLength.toFixed(3)}`
       );
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `flowsim-report-${model.id}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const allRecords: EntityRecord[] = snapshot.entityRecords ?? [];
+  const outputNodes = useMemo(
+    () => model.nodes.filter((n) => n.type === 'output'),
+    [model.nodes]
+  );
+  const distinctTypes = useMemo(
+    () => Array.from(new Set(allRecords.map((r) => r.entityType))),
+    [allRecords]
+  );
+
+  const filteredEntityRecords = useMemo(() => {
+    const q = entitySearch.trim().toLowerCase();
+    return allRecords.filter((rec) => {
+      if (entityStatusFilter !== 'all' && rec.status !== entityStatusFilter) return false;
+      if (entityTypeFilter !== 'all' && rec.entityType !== entityTypeFilter) return false;
+      if (outputNodeFilter !== 'all' && rec.outputNodeId !== outputNodeFilter) return false;
+      if (!q) return true;
+      const hay = `#${rec.id} ${rec.entityType} ${rec.outputNodeName ?? ''} ${
+        rec.currentNodeName ?? ''
+      } ${Object.entries(rec.attributes)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [allRecords, entityStatusFilter, entityTypeFilter, outputNodeFilter, entitySearch]);
+
+  const displayedRecords = showAllEntities
+    ? filteredEntityRecords
+    : filteredEntityRecords.slice(0, 100);
+
+  const handleExportEntityCsv = () => {
+    const attrKeySet = new Set<string>();
+    for (const r of filteredEntityRecords) {
+      for (const k of Object.keys(r.attributes)) {
+        attrKeySet.add(k);
+      }
+    }
+    const attrKeys = Array.from(attrKeySet);
+    const header = [
+      'EntityID',
+      'EntityType',
+      'Status',
+      'CreatedAt',
+      'DisposedAt',
+      'CycleTime',
+      'WaitTime',
+      'ServiceTime',
+      'OutputOrNode',
+      'VisitedCount',
+      ...attrKeys.map((k) => `attr.${k}`),
+    ];
+    const csvRows = [header.join(',')];
+    for (const r of filteredEntityRecords) {
+      const base = [
+        r.id,
+        r.entityType,
+        r.status === 'disposed' ? '已完工' : '在制',
+        r.createdAt.toFixed(3),
+        r.disposedAt !== null ? r.disposedAt.toFixed(3) : '',
+        r.cycleTime.toFixed(3),
+        r.waitTime.toFixed(3),
+        r.serviceTime.toFixed(3),
+        r.outputNodeName || r.currentNodeName || '',
+        r.visitedCount,
+        ...attrKeys.map((k) => r.attributes[k] ?? ''),
+      ];
+      csvRows.push(
+        base.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(',')
+      );
+    }
+    const blob = new Blob(['\uFEFF' + csvRows.join('\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `flowsim-entities-${model.id}.csv`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Large Time-Series SVG
@@ -123,6 +220,14 @@ export function AnalyticsView({
             >
               <Download className="w-3.5 h-3.5" />
               <span>导出 CSV 报表</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadModelHtml(model, snapshot)}
+              className="h-9 px-3.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-md flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>导出 HTML 报告</span>
             </button>
           </div>
         </div>
@@ -447,6 +552,187 @@ export function AnalyticsView({
                 ))}
               </tbody>
             </table>
+          )}
+        </div>
+
+        {/* By-Entity Detailed Output Records */}
+        <div
+          ref={entitySectionRef}
+          className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+        >
+          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                实体明细输出记录 (By Entity Output Record)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+                共捕获 {allRecords.length} 条实体轨迹（当前筛选 {filteredEntityRecords.length} 条）
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={filteredEntityRecords.length === 0}
+              onClick={handleExportEntityCsv}
+              className="h-8 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-medium rounded-md flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出明细 CSV (By Entity)</span>
+            </button>
+          </div>
+
+          <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[200px] max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                aria-label="搜索实体记录"
+                value={entitySearch}
+                onChange={(e) => setEntitySearch(e.target.value)}
+                placeholder="搜索 #ID、实体类型或属性值..."
+                className="w-full h-7 pl-7 pr-2 text-xs bg-white border border-slate-200 rounded"
+              />
+            </div>
+
+            <select
+              aria-label="按完工状态筛选"
+              value={entityStatusFilter}
+              onChange={(e) =>
+                setEntityStatusFilter(e.target.value as 'all' | 'disposed' | 'active')
+              }
+              className="h-7 px-2 text-xs bg-white border border-slate-200 rounded"
+            >
+              <option value="all">全部状态</option>
+              <option value="disposed">已完工离开 (Disposed)</option>
+              <option value="active">在制中 (WIP)</option>
+            </select>
+
+            {distinctTypes.length > 1 && (
+              <select
+                aria-label="按实体类型筛选"
+                value={entityTypeFilter}
+                onChange={(e) => setEntityTypeFilter(e.target.value)}
+                className="h-7 px-2 text-xs bg-white border border-slate-200 rounded"
+              >
+                <option value="all">全部实体类型</option>
+                {distinctTypes.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {outputNodes.length > 1 && (
+              <select
+                aria-label="按出口节点筛选"
+                value={outputNodeFilter}
+                onChange={(e) => setOutputNodeFilter(e.target.value)}
+                className="h-7 px-2 text-xs bg-white border border-slate-200 rounded"
+              >
+                <option value="all">全部 Output 出口</option>
+                {outputNodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {filteredEntityRecords.length > 100 && (
+              <button
+                type="button"
+                onClick={() => setShowAllEntities((v) => !v)}
+                className="ml-auto text-xs text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+              >
+                {showAllEntities
+                  ? '仅显示前 100 条'
+                  : `展开全部 (${filteredEntityRecords.length} 条)`}
+              </button>
+            )}
+          </div>
+
+          {displayedRecords.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-400">
+              暂无符合条件的实体记录；运行仿真后即可查看每个实体的完整进出时间与属性明细。
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 sticky top-0 z-10">
+                  <tr>
+                    <th className="py-2 px-3 font-medium">#ID</th>
+                    <th className="py-2 px-3 font-medium">实体类型</th>
+                    <th className="py-2 px-3 font-medium">状态</th>
+                    <th className="py-2 px-3 font-medium text-right">到达 ({unit})</th>
+                    <th className="py-2 px-3 font-medium text-right">离开 ({unit})</th>
+                    <th className="py-2 px-3 font-medium text-right">总周期</th>
+                    <th className="py-2 px-3 font-medium text-right">排队等待</th>
+                    <th className="py-2 px-3 font-medium text-right">服务耗时</th>
+                    <th className="py-2 px-3 font-medium">出口 / 当前节点</th>
+                    <th className="py-2 px-3 font-medium text-right">经停</th>
+                    <th className="py-2 px-3 font-medium">属性明细 (Attributes)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {displayedRecords.map((rec) => {
+                    const attrEntries = Object.entries(rec.attributes);
+                    return (
+                      <tr key={rec.id} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 font-mono font-semibold text-slate-800">
+                          #{rec.id}
+                        </td>
+                        <td className="py-2 px-3 text-slate-800 whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              className="w-2 h-2 rounded-full inline-block shrink-0"
+                              style={{ backgroundColor: rec.color }}
+                            />
+                            {rec.entityType}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 whitespace-nowrap">
+                          <span
+                            className={`text-[11px] font-medium ${
+                              rec.status === 'disposed'
+                                ? 'text-emerald-700'
+                                : 'text-blue-700'
+                            }`}
+                          >
+                            {rec.status === 'disposed' ? '已完工' : '在制'}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                          {rec.createdAt.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                          {rec.disposedAt !== null ? rec.disposedAt.toFixed(2) : '-'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {rec.cycleTime.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-700">
+                          {rec.waitTime.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-blue-700">
+                          {rec.serviceTime.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                          {rec.outputNodeName || rec.currentNodeName || '-'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500">
+                          {rec.visitedCount}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-[11px] text-slate-600 max-w-xs truncate">
+                          {attrEntries.length === 0
+                            ? '-'
+                            : attrEntries.map(([k, v]) => `${k}=${v}`).join(', ')}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       </div>

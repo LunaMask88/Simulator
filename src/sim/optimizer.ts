@@ -1,7 +1,7 @@
 import { DiscreteEventEngine } from './engine.ts';
 import { evaluateSafeFormula, validateSafeFormula } from './expr.ts';
 import { SeededRandom } from './prng.ts';
-import type { DistributionConfig, SimModel, SimNode, TimeUnit } from './types.ts';
+import type { DistributionConfig, NumberType, SimModel, SimNode, TimeUnit } from './types.ts';
 
 export type MetricKey =
   | 'avgCycleTime'
@@ -157,6 +157,8 @@ export interface DecisionVariable {
   kind: DecisionVariableKind;
   targetId: string; // resourceId or nodeId
   label: string;
+  numberType?: NumberType;
+  integerLocked?: boolean;
   currentValue: number;
   min: number;
   max: number;
@@ -295,33 +297,41 @@ function getDistPrimaryParam(dist: DistributionConfig): number {
   }
 }
 
-function setDistPrimaryParam(dist: DistributionConfig, targetValue: number): DistributionConfig {
-  const safeVal = Math.max(0.05, targetValue);
+function setDistPrimaryParam(
+  dist: DistributionConfig,
+  targetValue: number,
+  integerOnly = false
+): DistributionConfig {
+  const safeVal = integerOnly
+    ? Math.max(1, Math.round(targetValue))
+    : Math.max(0.05, targetValue);
   const current = Math.max(0.05, getDistPrimaryParam(dist));
   const ratio = safeVal / current;
+  const fmt = (n: number, minBound = 0.05) =>
+    integerOnly ? Math.max(1, Math.round(n)) : roundVal(Math.max(minBound, n));
   switch (dist.type) {
     case 'constant':
-      return { ...dist, value: roundVal(safeVal) };
+      return { ...dist, value: fmt(safeVal) };
     case 'exponential':
-      return { ...dist, mean: roundVal(safeVal) };
+      return { ...dist, mean: fmt(safeVal) };
     case 'normal':
       return {
         ...dist,
-        mean: roundVal(safeVal),
+        mean: fmt(safeVal),
         stdDev: roundVal(Math.max(0.05, (dist.stdDev ?? current * 0.2) * ratio)),
       };
     case 'uniform':
       return {
         ...dist,
-        min: roundVal(Math.max(0.05, (dist.min ?? current * 0.7) * ratio)),
-        max: roundVal(Math.max(0.1, (dist.max ?? current * 1.3) * ratio)),
+        min: fmt((dist.min ?? current * 0.7) * ratio),
+        max: fmt((dist.max ?? current * 1.3) * ratio, 0.1),
       };
     case 'triangular':
       return {
         ...dist,
-        min: roundVal(Math.max(0.05, (dist.min ?? current * 0.7) * ratio)),
-        mode: roundVal(safeVal),
-        max: roundVal(Math.max(0.1, (dist.max ?? current * 1.3) * ratio)),
+        min: fmt((dist.min ?? current * 0.7) * ratio),
+        mode: fmt(safeVal),
+        max: fmt((dist.max ?? current * 1.3) * ratio, 0.1),
       };
     case 'empirical': {
       if (!dist.empirical) return dist;
@@ -329,7 +339,7 @@ function setDistPrimaryParam(dist: DistributionConfig, targetValue: number): Dis
         ...dist,
         empirical: {
           ...dist.empirical,
-          values: dist.empirical.values.map((v) => roundVal(Math.max(0.05, v * ratio))),
+          values: dist.empirical.values.map((v) => fmt(v * ratio)),
         },
       };
     }
@@ -386,19 +396,32 @@ function roundVal(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
+export function isDecisionVarInteger(v: Pick<DecisionVariable, 'kind' | 'numberType' | 'integerLocked'>): boolean {
+  if (v.integerLocked) return true;
+  if (v.numberType) return v.numberType === 'integer';
+  return (
+    v.kind === 'resource_capacity' ||
+    v.kind === 'batch_size' ||
+    v.kind === 'pickup_max_qty'
+  );
+}
+
 export function getVariableDomainValues(v: DecisionVariable): number[] {
-  const step = Math.max(0.001, Math.abs(v.step));
-  const lo = Math.min(v.min, v.max);
-  const hi = Math.max(v.min, v.max);
+  const intOnly = isDecisionVarInteger(v);
+  const step = intOnly
+    ? Math.max(1, Math.round(Math.abs(v.step) || 1))
+    : Math.max(0.001, Math.abs(v.step));
+  const lo = intOnly ? Math.round(Math.min(v.min, v.max)) : Math.min(v.min, v.max);
+  const hi = intOnly ? Math.round(Math.max(v.min, v.max)) : Math.max(v.min, v.max);
   const values: number[] = [];
   const maxSteps = 200;
   for (let i = 0; i <= maxSteps; i++) {
-    const val = roundVal(lo + i * step);
+    const val = intOnly ? Math.round(lo + i * step) : roundVal(lo + i * step);
     if (val > hi + 1e-6) break;
     values.push(val);
   }
   if (values.length === 0) {
-    values.push(roundVal(lo));
+    values.push(intOnly ? Math.round(lo) : roundVal(lo));
   }
   return values;
 }
@@ -406,7 +429,9 @@ export function getVariableDomainValues(v: DecisionVariable): number[] {
 export function getBaselineVariableValues(variables: DecisionVariable[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const v of variables) {
-    out[v.id] = roundVal(v.currentValue);
+    out[v.id] = isDecisionVarInteger(v)
+      ? Math.round(v.currentValue)
+      : roundVal(v.currentValue);
   }
   return out;
 }
@@ -421,6 +446,7 @@ export function applyCandidateToModel(
     if (!v.enabled) continue;
     const rawVal = values[v.id];
     if (rawVal === undefined) continue;
+    const intOnly = isDecisionVarInteger(v);
 
     if (v.kind === 'resource_capacity') {
       const res = clone.resources.find((r) => r.id === v.targetId);
@@ -433,7 +459,10 @@ export function applyCandidateToModel(
     if (v.kind === 'global_variable') {
       const gVar = (clone.variables ?? []).find((gv) => gv.id === v.targetId);
       if (gVar) {
-        gVar.initialValue = roundVal(rawVal);
+        const useInt = v.numberType
+          ? v.numberType === 'integer'
+          : gVar.numberType === 'integer';
+        gVar.initialValue = useInt ? Math.round(rawVal) : roundVal(rawVal);
       }
       continue;
     }
@@ -454,18 +483,25 @@ export function applyCandidateToModel(
         break;
       case 'input_arrival_interval':
         if (node.type === 'input') {
-          node.config.arrivalDist = setDistPrimaryParam(node.config.arrivalDist, rawVal);
+          node.config.arrivalDist = setDistPrimaryParam(
+            node.config.arrivalDist,
+            rawVal,
+            intOnly
+          );
         }
         break;
       case 'decide_probability':
         if (node.type === 'decide' && node.config.mode === 'probability') {
-          node.config.probability = Math.max(0, Math.min(100, roundVal(rawVal)));
+          const val = intOnly ? Math.round(rawVal) : roundVal(rawVal);
+          node.config.probability = Math.max(0, Math.min(100, val));
         }
         break;
       case 'hold_threshold':
         if (node.type === 'hold') {
           if (node.config.mode === 'clock-interval') {
-            node.config.interval = Math.max(0.5, roundVal(rawVal));
+            node.config.interval = intOnly
+              ? Math.max(1, Math.round(rawVal))
+              : Math.max(0.05, roundVal(rawVal));
           } else {
             node.config.threshold = Math.max(1, Math.round(rawVal));
           }
@@ -473,7 +509,8 @@ export function applyCandidateToModel(
         break;
       case 'process_delay_scale':
         if (node.type === 'process') {
-          node.config.delayDist = scaleDistribution(node.config.delayDist, rawVal);
+          const s = intOnly ? Math.max(1, Math.round(rawVal)) : rawVal;
+          node.config.delayDist = scaleDistribution(node.config.delayDist, s);
         }
         break;
     }
@@ -513,7 +550,7 @@ export function evaluateModelMetrics(
               seed: model.settings.seed + r * 97,
             },
           };
-    const eng = new DiscreteEventEngine(runModel);
+    const eng = new DiscreteEventEngine(runModel, { skipEntityRecords: true });
     const snap = eng.runToEnd();
     const resStats = Object.values(snap.resourceStats);
     const avgUtilPct =
@@ -671,6 +708,8 @@ export interface AvailableVariableOption {
   kind: DecisionVariableKind;
   targetId: string;
   label: string;
+  numberType: NumberType;
+  integerLocked?: boolean;
   currentValue: number;
   defaultMin: number;
   defaultMax: number;
@@ -686,6 +725,8 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
       kind: 'resource_capacity',
       targetId: res.id,
       label: `${res.name} · 数量`,
+      numberType: 'integer',
+      integerLocked: true,
       currentValue: res.capacity,
       defaultMin: Math.max(1, res.capacity - 1),
       defaultMax: Math.max(res.capacity + 2, 3),
@@ -696,15 +737,18 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
 
   for (const gv of model.variables ?? []) {
     if (gv.kind !== 'parameter') continue;
-    const cur = gv.initialValue;
-    const step = Math.abs(cur) >= 50 ? 10 : Math.abs(cur) >= 10 ? 2 : 1;
+    const nType: NumberType = gv.numberType === 'integer' ? 'integer' : 'decimal';
+    const cur = nType === 'integer' ? Math.round(gv.initialValue) : gv.initialValue;
+    const rawStep = Math.abs(cur) >= 50 ? 10 : Math.abs(cur) >= 10 ? 2 : 1;
+    const step = nType === 'integer' ? Math.max(1, Math.round(rawStep)) : rawStep;
     options.push({
       kind: 'global_variable',
       targetId: gv.id,
       label: `${gv.label || gv.name} · 参数`,
+      numberType: nType,
       currentValue: cur,
-      defaultMin: roundVal(Math.max(0, cur - step * 2)),
-      defaultMax: roundVal(cur + step * 3),
+      defaultMin: nType === 'integer' ? Math.max(0, Math.round(cur - step * 2)) : roundVal(Math.max(0, cur - step * 2)),
+      defaultMax: nType === 'integer' ? Math.round(cur + step * 3) : roundVal(cur + step * 3),
       defaultStep: step,
       unit: gv.unit || '',
     });
@@ -717,6 +761,8 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         kind: 'batch_size',
         targetId: node.id,
         label: `${node.name} · 打包批量`,
+        numberType: 'integer',
+        integerLocked: true,
         currentValue: cur,
         defaultMin: Math.max(2, cur - 2),
         defaultMax: cur + 2,
@@ -730,6 +776,8 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         kind: 'pickup_max_qty',
         targetId: node.id,
         label: `${node.name} · 最大拾取量`,
+        numberType: 'integer',
+        integerLocked: true,
         currentValue: cur,
         defaultMin: Math.max(2, cur - step * 2),
         defaultMax: cur + step * 4,
@@ -742,6 +790,7 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         kind: 'decide_probability',
         targetId: node.id,
         label: `${node.name} · True 概率`,
+        numberType: Number.isInteger(cur) ? 'integer' : 'decimal',
         currentValue: cur,
         defaultMin: Math.max(5, cur - 15),
         defaultMax: Math.min(98, cur + 15),
@@ -755,6 +804,7 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         kind: 'input_arrival_interval',
         targetId: node.id,
         label: `${node.name} · 到达间隔`,
+        numberType: node.config.arrivalDist.numberType === 'integer' ? 'integer' : 'decimal',
         currentValue: cur,
         defaultMin: roundVal(Math.max(step, cur - step * 3)),
         defaultMax: roundVal(cur + step * 2),
@@ -769,6 +819,8 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         kind: 'hold_threshold',
         targetId: node.id,
         label: `${node.name} · ${isClock ? '放行周期' : '放行阈值'}`,
+        numberType: isClock && !Number.isInteger(cur) ? 'decimal' : 'integer',
+        integerLocked: !isClock,
         currentValue: cur,
         defaultMin: Math.max(1, cur - step * 2),
         defaultMax: cur + step * 2,
@@ -780,6 +832,7 @@ export function listAvailableVariables(model: SimModel): AvailableVariableOption
         kind: 'process_delay_scale',
         targetId: node.id,
         label: `${node.name} · 耗时倍率`,
+        numberType: 'decimal',
         currentValue: 1,
         defaultMin: 0.7,
         defaultMax: 1.2,
@@ -829,6 +882,8 @@ export function buildDefaultOptimizationConfig(model: SimModel): OptimizationCon
       kind: opt.kind,
       targetId: opt.targetId,
       label: opt.label,
+      numberType: opt.numberType,
+      ...(opt.integerLocked ? { integerLocked: true } : {}),
       currentValue: opt.currentValue,
       min: opt.defaultMin,
       max: opt.defaultMax,

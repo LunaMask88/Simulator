@@ -53,15 +53,18 @@ export function sampleDistribution(
   rng: SeededRandom,
   context?: SampleContext
 ): number {
+  let raw: number;
   switch (dist.type) {
     case 'constant': {
       const val = Number.isFinite(dist.value) ? Number(dist.value) : 1;
-      return Math.max(0, val);
+      raw = Math.max(0, val);
+      break;
     }
 
     case 'exponential': {
       const mean = Number.isFinite(dist.mean) && (dist.mean ?? 0) > 0 ? Number(dist.mean) : 1;
-      return -mean * Math.log(rng.nextOpen());
+      raw = -mean * Math.log(rng.nextOpen());
+      break;
     }
 
     case 'uniform': {
@@ -69,7 +72,8 @@ export function sampleDistribution(
       const rawMax = Number.isFinite(dist.max) ? Number(dist.max) : rawMin + 1;
       const lo = Math.max(0, Math.min(rawMin, rawMax));
       const hi = Math.max(lo, rawMax);
-      return lo + (hi - lo) * rng.next();
+      raw = lo + (hi - lo) * rng.next();
+      break;
     }
 
     case 'normal': {
@@ -79,7 +83,8 @@ export function sampleDistribution(
       const u1 = rng.nextOpen();
       const u2 = rng.next();
       const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-      return Math.max(0, mean + z * stdDev);
+      raw = Math.max(0, mean + z * stdDev);
+      break;
     }
 
     case 'triangular': {
@@ -87,36 +92,48 @@ export function sampleDistribution(
       const b = Math.max(a, Number.isFinite(dist.max) ? Number(dist.max) : a + 2);
       const rawMode = Number.isFinite(dist.mode) ? Number(dist.mode) : (a + b) / 2;
       const c = Math.min(b, Math.max(a, rawMode));
-      if (b === a) return a;
+      if (b === a) {
+        raw = a;
+        break;
+      }
       const u = rng.next();
       const fc = (c - a) / (b - a);
       if (u < fc) {
-        return a + Math.sqrt(u * (b - a) * (c - a));
+        raw = a + Math.sqrt(u * (b - a) * (c - a));
+      } else {
+        raw = b - Math.sqrt((1 - u) * (b - a) * (b - c));
       }
-      return b - Math.sqrt((1 - u) * (b - a) * (b - c));
+      break;
     }
 
     case 'formula': {
       const expr = dist.formula?.trim();
-      if (!expr) return 1;
+      if (!expr) {
+        raw = 1;
+        break;
+      }
       try {
         const val = evaluateSafeFormula(expr, context?.formulaVars ?? {}, {
           allowUnknownAttr: true,
           rng,
         });
-        return Math.max(0, val);
+        raw = Math.max(0, val);
       } catch {
-        return 1;
+        raw = 1;
       }
+      break;
     }
 
     case 'empirical': {
-      return Math.max(0, drawEmpiricalValue(dist.empirical, rng, context?.empiricalCursorRef));
+      raw = Math.max(0, drawEmpiricalValue(dist.empirical, rng, context?.empiricalCursorRef));
+      break;
     }
 
     default:
-      return 1;
+      raw = 1;
+      break;
   }
+  return dist.numberType === 'integer' ? Math.max(0, Math.round(raw)) : raw;
 }
 
 export function formatDistributionShort(dist: DistributionConfig): string {

@@ -1,5 +1,5 @@
 import { evaluateSafeFormula, validateSafeFormula } from '../sim/expr';
-import type { DistributionConfig, DistributionType, TimeUnit } from '../sim/types';
+import type { DistributionConfig, DistributionType, NumberType, TimeUnit } from '../sim/types';
 import { EmpiricalDataEditor } from './EmpiricalDataEditor';
 
 interface DistributionEditorProps {
@@ -37,16 +37,22 @@ export function DistributionEditor({
   knownFormulaVars = [],
   formulaSampleVars = {},
 }: DistributionEditorProps) {
+  const numberType: NumberType = value.numberType === 'integer' ? 'integer' : 'decimal';
+
   const handleTypeChange = (type: DistributionType) => {
+    const keepNumType = numberType === 'integer' ? { numberType: 'integer' as const } : {};
     switch (type) {
-      case 'constant':
-        onChange({ type, value: value.value ?? value.mean ?? value.mode ?? 3 });
+      case 'constant': {
+        const raw = value.value ?? value.mean ?? value.mode ?? 3;
+        onChange({ ...keepNumType, type, value: numberType === 'integer' ? Math.round(raw) : raw });
         break;
+      }
       case 'exponential':
-        onChange({ type, mean: value.mean ?? value.value ?? 5 });
+        onChange({ ...keepNumType, type, mean: value.mean ?? value.value ?? 5 });
         break;
       case 'uniform':
         onChange({
+          ...keepNumType,
           type,
           min: value.min ?? 1,
           max: value.max ?? Math.max((value.min ?? 1) + 2, 5),
@@ -54,6 +60,7 @@ export function DistributionEditor({
         break;
       case 'normal':
         onChange({
+          ...keepNumType,
           type,
           mean: value.mean ?? value.value ?? 5,
           stdDev: value.stdDev ?? 1,
@@ -63,11 +70,12 @@ export function DistributionEditor({
         const min = value.min ?? 2;
         const max = value.max ?? Math.max(min + 4, 8);
         const mode = value.mode ?? Number(((min + max) / 2).toFixed(1));
-        onChange({ type, min, mode, max });
+        onChange({ ...keepNumType, type, min, mode, max });
         break;
       }
       case 'formula':
         onChange({
+          ...keepNumType,
           type,
           formula:
             value.formula ||
@@ -76,6 +84,7 @@ export function DistributionEditor({
         break;
       case 'empirical':
         onChange({
+          ...keepNumType,
           type,
           empirical: value.empirical ?? {
             mode: 'random-sample',
@@ -86,11 +95,24 @@ export function DistributionEditor({
     }
   };
 
+  const handleNumberTypeChange = (nextType: NumberType) => {
+    const nextDist: DistributionConfig = {
+      ...value,
+      numberType: nextType,
+    };
+    if (nextType === 'integer' && value.type === 'constant' && value.value !== undefined) {
+      nextDist.value = Math.max(0, Math.round(value.value));
+    }
+    onChange(nextDist);
+  };
+
   const numChange = (field: keyof DistributionConfig, raw: string) => {
     const parsed = parseFloat(raw);
+    const val = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
     onChange({
       ...value,
-      [field]: Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
+      [field]:
+        numberType === 'integer' && field === 'value' ? Math.round(val) : val,
     });
   };
 
@@ -141,7 +163,9 @@ export function DistributionEditor({
         },
         { allowUnknownAttr: true }
       );
-      return Math.max(0, val).toFixed(2);
+      return numberType === 'integer'
+        ? String(Math.round(Math.max(0, val)))
+        : Math.max(0, val).toFixed(2);
     } catch {
       return null;
     }
@@ -150,13 +174,24 @@ export function DistributionEditor({
   return (
     <div className="space-y-2.5">
       <div>
-        <label
-          htmlFor={`${idPrefix}-dist-type`}
-          className="block text-xs font-medium text-slate-600 mb-1"
-        >
-          {label}
-          {unit ? <span className="text-slate-400 font-mono ml-1">({unit})</span> : null}
-        </label>
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <label
+            htmlFor={`${idPrefix}-dist-type`}
+            className="text-xs font-medium text-slate-600 truncate"
+          >
+            {label}
+            {unit ? <span className="text-slate-400 font-mono ml-1">({unit})</span> : null}
+          </label>
+          <select
+            aria-label={`${label} 数值属性`}
+            value={numberType}
+            onChange={(e) => handleNumberTypeChange(e.target.value as NumberType)}
+            className="h-6 px-1.5 text-[10px] bg-slate-50 border border-slate-200 rounded text-slate-700 shrink-0 cursor-pointer"
+          >
+            <option value="decimal">小数</option>
+            <option value="integer">整数</option>
+          </select>
+        </div>
         <select
           id={`${idPrefix}-dist-type`}
           value={value.type}
@@ -183,7 +218,7 @@ export function DistributionEditor({
             id={`${idPrefix}-val`}
             type="number"
             min={0}
-            step={0.5}
+            step={numberType === 'integer' ? 1 : 0.5}
             value={value.value ?? 1}
             onChange={(e) => numChange('value', e.target.value)}
             className="w-full h-8 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"

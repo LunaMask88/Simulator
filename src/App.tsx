@@ -3,9 +3,11 @@ import {
   BookmarkPlus,
   Check,
   FastForward,
+  FileCode2,
   Pause,
   Play,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   StepForward,
 } from 'lucide-react';
@@ -16,10 +18,12 @@ import { CanvasAIChatDrawer } from './components/CanvasAIChatDrawer';
 import { FlowCanvas } from './components/FlowCanvas';
 import { ModulePalette } from './components/ModulePalette';
 import { OptimizerView } from './components/OptimizerView';
+import { ParameterReviewModal } from './components/ParameterReviewModal';
 import { PresetsView } from './components/PresetsView';
 import { PropertyInspector } from './components/PropertyInspector';
 import { ResourceManagerView } from './components/ResourceManagerView';
 import { SaveModelModal } from './components/SaveModelModal';
+import { ScreenRecorderControl } from './components/ScreenRecorderControl';
 import {
   auth,
   googleProvider,
@@ -35,6 +39,7 @@ import {
   subscribeUserSavedModels,
 } from './services/savedModelsCloud';
 import { DiscreteEventEngine, validateModel } from './sim/engine';
+import { downloadModelHtml } from './sim/exportHtml';
 import {
   buildDefaultOptimizationConfig,
   listAvailableVariables,
@@ -323,11 +328,17 @@ export default function App() {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [paramReviewOpen, setParamReviewOpen] = useState(false);
+  const [focusEntityRecordsTrigger, setFocusEntityRecordsTrigger] = useState(0);
 
   const engineRef = useRef<DiscreteEventEngine>(new DiscreteEventEngine(model));
   const [snapshot, setSnapshot] = useState<SimSnapshot>(() =>
     engineRef.current.getSnapshot()
   );
+  const modelRef = useRef<SimModel>(model);
+  modelRef.current = model;
+  const snapshotRef = useRef<SimSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
   const [isRunning, setIsRunning] = useState(false);
   const [speed, setSpeed] = useState(8); // simulation time-units per real second
   const speedRef = useRef(speed);
@@ -423,9 +434,25 @@ export default function App() {
         })
         .map((v) => {
           const opt = availMap.get(`${v.kind}:${v.targetId}`)!;
-          if (opt.currentValue !== v.currentValue || opt.label !== v.label) {
+          const nextNumType =
+            v.kind === 'global_variable' || opt.integerLocked || !v.numberType
+              ? opt.numberType
+              : v.numberType;
+          const nextLocked = Boolean(opt.integerLocked);
+          if (
+            opt.currentValue !== v.currentValue ||
+            opt.label !== v.label ||
+            nextNumType !== v.numberType ||
+            nextLocked !== Boolean(v.integerLocked)
+          ) {
             changed = true;
-            return { ...v, currentValue: opt.currentValue, label: opt.label };
+            return {
+              ...v,
+              currentValue: opt.currentValue,
+              label: opt.label,
+              numberType: nextNumType,
+              ...(nextLocked ? { integerLocked: true } : { integerLocked: undefined }),
+            };
           }
           return v;
         });
@@ -700,6 +727,15 @@ export default function App() {
       ...prev,
       pinnedCharts: (prev.pinnedCharts ?? []).map((c) =>
         c.id === chartId ? { ...c, x, y } : c
+      ),
+    }));
+  };
+
+  const handleUpdatePinnedChart = (updated: PinnedCanvasChart) => {
+    setModel((prev) => ({
+      ...prev,
+      pinnedCharts: (prev.pinnedCharts ?? []).map((c) =>
+        c.id === updated.id ? updated : c
       ),
     }));
   };
@@ -1089,35 +1125,35 @@ export default function App() {
       {/* Dedicated Simulation Transport & Clock Toolbar */}
       <div className="h-11 px-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
         {/* Left: Model Title + Transport Controls */}
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-xs font-semibold text-slate-800 truncate max-w-[220px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-xs font-semibold text-slate-800 truncate max-w-[150px] xl:max-w-[200px]">
             {model.name}
           </span>
           <div className="w-px h-4 bg-slate-200 shrink-0" />
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={handleStep}
               title="按离散事件列表 (FEL) 单步推进"
-              className="h-7 px-2.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="h-7 px-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <StepForward className="w-3.5 h-3.5" />
-              <span>单步事件</span>
+              <span>单步</span>
             </button>
             <button
               type="button"
               onClick={handleRunToEnd}
               title="瞬时计算并直达仿真终点"
-              className="h-7 px-2.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="h-7 px-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <FastForward className="w-3.5 h-3.5" />
-              <span>快速完成</span>
+              <span>快进</span>
             </button>
             <button
               type="button"
               onClick={handleReset}
               title="重置仿真时钟与统计数据"
-              className="h-7 px-2.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="h-7 px-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>重置</span>
@@ -1125,12 +1161,34 @@ export default function App() {
             <div className="w-px h-4 bg-slate-200 shrink-0 mx-0.5" />
             <button
               type="button"
+              onClick={() => setParamReviewOpen(true)}
+              title="集中预览与调参：核心参数、属性、全局变量与自定义函数"
+              className="h-7 px-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-600" />
+              <span>调参总览</span>
+            </button>
+            <ScreenRecorderControl
+              getModel={() => modelRef.current}
+              getSnapshot={() => snapshotRef.current}
+            />
+            <button
+              type="button"
+              onClick={() => downloadModelHtml(model, snapshot)}
+              title="导出自包含可交互 HTML 模型与仿真报告"
+              className="h-7 px-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-emerald-600" />
+              <span>导出HTML</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setSaveModalOpen(true)}
               title="保存当前模型到「主题案例 → 我保存的模型」"
-              className="h-7 px-2.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="h-7 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <BookmarkPlus className="w-3.5 h-3.5" />
-              <span>保存模型</span>
+              <span>保存</span>
             </button>
             <button
               type="button"
@@ -1139,14 +1197,14 @@ export default function App() {
                 setAiChatOpen((v) => !v);
               }}
               title="在画布内与 AI 对话并直接修改模型"
-              className={`h-7 px-2.5 text-xs font-medium rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+              className={`h-7 px-2 text-xs font-medium rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
                 aiChatOpen && activeView === 'canvas'
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'text-slate-700 bg-white hover:bg-slate-100 border-slate-200'
               }`}
             >
               <Sparkles className="w-3.5 h-3.5 text-blue-600" />
-              <span>AI 对话改模</span>
+              <span>AI改模</span>
             </button>
             {saveNotice && (
               <span className="text-[11px] font-medium text-emerald-700 flex items-center gap-1 whitespace-nowrap">
@@ -1243,6 +1301,7 @@ export default function App() {
                 onDropNewNode={(type, x, y) => handleAddNode(type, x, y)}
                 onDropLiveChart={handleDropLiveChart}
                 onMovePinnedChart={handleMovePinnedChart}
+                onUpdatePinnedChart={handleUpdatePinnedChart}
                 onDeletePinnedChart={handleDeletePinnedChart}
               />
 
@@ -1280,6 +1339,10 @@ export default function App() {
                 onUpdateSettings={handleUpdateSettings}
                 onUpdateVariables={handleUpdateVariables}
                 onSaveCustomTemplate={handleSaveCustomTemplate}
+                onOpenEntityRecords={() => {
+                  setActiveView('analytics');
+                  setFocusEntityRecordsTrigger((c) => c + 1);
+                }}
               />
             )}
           </>
@@ -1312,6 +1375,7 @@ export default function App() {
             model={model}
             snapshot={snapshot}
             onRunToEnd={handleRunToEnd}
+            focusEntityRecordsTrigger={focusEntityRecordsTrigger}
           />
         )}
 
@@ -1352,6 +1416,15 @@ export default function App() {
         isCloudSignedIn={Boolean(authUser?.emailVerified)}
         onClose={() => setSaveModalOpen(false)}
         onConfirmSave={handleConfirmSaveModal}
+      />
+
+      <ParameterReviewModal
+        isOpen={paramReviewOpen}
+        model={model}
+        validationIssues={validationIssues}
+        onClose={() => setParamReviewOpen(false)}
+        onCommitModel={(updater) => commitLogicChange(updater)}
+        onRunToEnd={handleRunToEnd}
       />
     </div>
   );

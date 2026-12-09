@@ -1,20 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
+  Check,
   FastForward,
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   StepForward,
 } from 'lucide-react';
 import { AIModelBuilderView } from './components/AIModelBuilderView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BottomTelemetryDrawer } from './components/BottomTelemetryDrawer';
+import { CanvasAIChatDrawer } from './components/CanvasAIChatDrawer';
 import { FlowCanvas } from './components/FlowCanvas';
 import { ModulePalette } from './components/ModulePalette';
 import { OptimizerView } from './components/OptimizerView';
 import { PresetsView } from './components/PresetsView';
 import { PropertyInspector } from './components/PropertyInspector';
 import { ResourceManagerView } from './components/ResourceManagerView';
+import { SaveModelModal } from './components/SaveModelModal';
+import {
+  auth,
+  googleProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from './firebase';
+import {
+  deleteCloudSavedModel,
+  renameCloudSavedModel,
+  saveModelToCloud,
+  subscribeUserSavedModels,
+} from './services/savedModelsCloud';
 import { DiscreteEventEngine, validateModel } from './sim/engine';
 import {
   buildDefaultOptimizationConfig,
@@ -23,12 +42,24 @@ import {
   type OptimizationResult,
 } from './sim/optimizer';
 import { clonePreset } from './sim/presets';
+import {
+  buildSavedModelRecord,
+  loadLocalSavedModels,
+  mergeSavedModels,
+  removeSavedModelFromList,
+  saveLocalSavedModels,
+  upsertSavedModelInList,
+} from './sim/savedModels';
 import type {
   CustomModuleTemplate,
   EdgePort,
   GlobalVariableDef,
+  LiveMetricSeries,
   NodeType,
+  PinnedCanvasChart,
   ResourceDef,
+  SavedModelRecord,
+  SavedModelSource,
   SimModel,
   SimNode,
   SimSettings,
@@ -291,6 +322,7 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
 
   const engineRef = useRef<DiscreteEventEngine>(new DiscreteEventEngine(model));
   const [snapshot, setSnapshot] = useState<SimSnapshot>(() =>
@@ -308,6 +340,64 @@ export default function App() {
   const [customTemplates, setCustomTemplates] = useState<CustomModuleTemplate[]>(
     () => loadCustomTemplates()
   );
+
+  // Saved models library (local + optional Firebase Firestore cloud sync)
+  const [savedModels, setSavedModels] = useState<SavedModelRecord[]>(() =>
+    loadLocalSavedModels()
+  );
+  const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [currentModelSource, setCurrentModelSource] =
+    useState<SavedModelSource>('manual');
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveNotice, setSaveNotice] = useState('');
+
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authError, setAuthError] = useState('');
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const cloudIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (!user) {
+        cloudIdsRef.current = new Set();
+      }
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    saveLocalSavedModels(savedModels);
+  }, [savedModels]);
+
+  const authUid = authUser?.uid ?? null;
+  const authVerified = Boolean(authUser?.emailVerified);
+
+  useEffect(() => {
+    if (!authReady || !authUid || !authVerified) return;
+    const unsub = subscribeUserSavedModels(
+      authUid,
+      (cloudItems) => {
+        cloudIdsRef.current = new Set(cloudItems.map((c) => c.id));
+        setSavedModels((prevLocal) => {
+          const localOnly = prevLocal.filter(
+            (item) => !cloudIdsRef.current.has(item.id) && !item.syncedToCloud
+          );
+          return mergeSavedModels(localOnly, cloudItems);
+        });
+      },
+      (err) => {
+        setAuthError(
+          err.message.includes('permission')
+            ? '云端权限验证未通过，请确认使用已验证的 Google 账号登录。'
+            : '无法同步云端模型库，已自动保留本地保存版本。'
+        );
+      }
+    );
+    return unsub;
+  }, [authReady, authUid, authVerified]);
 
   useEffect(() => {
     try {
@@ -525,10 +615,24 @@ export default function App() {
 
   const handleMoveNode = (nodeId: string, x: number, y: number) => {
     // Visual position changes do not invalidate DES logic state
-    setModel((prev) => ({
-      ...prev,
-      nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n)),
-    }));
+    setModel((prev) => {
+      const target = prev.nodes.find((n) => n.id === nodeId);
+      const dx = target ? x - target.x : 0;
+      const dy = target ? y - target.y : 0;
+      return {
+        ...prev,
+        nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n)),
+        ...(prev.pinnedCharts && (dx !== 0 || dy !== 0)
+          ? {
+              pinnedCharts: prev.pinnedCharts.map((c) =>
+                c.attachedNodeId === nodeId
+                  ? { ...c, x: c.x + dx, y: c.y + dy }
+                  : c
+              ),
+            }
+          : {}),
+      };
+    });
   };
 
   const handleUpdateNode = (updated: SimNode) => {
@@ -545,8 +649,76 @@ export default function App() {
       edges: prev.edges.filter(
         (e) => e.sourceId !== nodeId && e.targetId !== nodeId
       ),
+      ...(prev.pinnedCharts
+        ? {
+            pinnedCharts: prev.pinnedCharts.filter(
+              (c) => c.attachedNodeId !== nodeId
+            ),
+          }
+        : {}),
     }));
     if (selectedNodeId === nodeId) setSelectedNodeId(null);
+  };
+
+  const handleDropLiveChart = (payload: {
+    metric: LiveMetricSeries;
+    x: number;
+    y: number;
+    attachedNodeId?: string;
+  }) => {
+    setModel((prev) => {
+      const existing = prev.pinnedCharts ?? [];
+      const newChart: PinnedCanvasChart = {
+        id: `pc-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        title: payload.metric.label,
+        metric: payload.metric,
+        x: payload.x,
+        y: payload.y,
+        ...(payload.attachedNodeId
+          ? { attachedNodeId: payload.attachedNodeId }
+          : {}),
+      };
+      return {
+        ...prev,
+        pinnedCharts: [...existing.slice(-24), newChart],
+      };
+    });
+  };
+
+  const handlePinChartFromDrawer = (metric: LiveMetricSeries) => {
+    const count = model.pinnedCharts?.length ?? 0;
+    const anchor = model.nodes[0];
+    handleDropLiveChart({
+      metric,
+      x: (anchor?.x ?? 120) + (count % 3) * 240,
+      y: Math.max(40, (anchor?.y ?? 200) - 130),
+    });
+  };
+
+  const handleMovePinnedChart = (chartId: string, x: number, y: number) => {
+    setModel((prev) => ({
+      ...prev,
+      pinnedCharts: (prev.pinnedCharts ?? []).map((c) =>
+        c.id === chartId ? { ...c, x, y } : c
+      ),
+    }));
+  };
+
+  const handleDeletePinnedChart = (chartId: string) => {
+    setModel((prev) => ({
+      ...prev,
+      pinnedCharts: (prev.pinnedCharts ?? []).filter((c) => c.id !== chartId),
+    }));
+  };
+
+  const handleApplyAIChatModel = (nextModel: SimModel) => {
+    setModel(nextModel);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    rebuildEngine(nextModel);
+    setOptConfig(buildDefaultOptimizationConfig(nextModel));
+    setOptResult(null);
+    setActiveView('canvas');
   };
 
   const handleConnect = (
@@ -620,14 +792,192 @@ export default function App() {
     }));
   };
 
-  const handleLoadModel = (nextModel: SimModel) => {
+  const handleLoadModel = (
+    nextModel: SimModel,
+    source: SavedModelSource = 'manual'
+  ) => {
     setModel(nextModel);
+    setActiveSavedId(null);
+    setCurrentModelSource(source);
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
     rebuildEngine(nextModel);
     setOptConfig(buildDefaultOptimizationConfig(nextModel));
     setOptResult(null);
     setActiveView('canvas');
+  };
+
+  const handleLoadSavedModel = (record: SavedModelRecord) => {
+    const cloned = structuredClone(record.model);
+    setModel(cloned);
+    setActiveSavedId(record.id);
+    setCurrentModelSource(record.source);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    rebuildEngine(cloned);
+    setOptConfig(buildDefaultOptimizationConfig(cloned));
+    setOptResult(null);
+    setActiveView('canvas');
+  };
+
+  const triggerSaveNotice = (text: string) => {
+    setSaveNotice(text);
+    window.setTimeout(() => {
+      setSaveNotice((cur) => (cur === text ? '' : cur));
+    }, 2600);
+  };
+
+  const persistSavedRecord = async (params: {
+    name: string;
+    description: string;
+    source: SavedModelSource;
+    overwriteId?: string;
+    modelToSave: SimModel;
+    updateActiveCanvasModel: boolean;
+  }) => {
+    const existing = params.overwriteId
+      ? savedModels.find((item) => item.id === params.overwriteId)
+      : undefined;
+
+    const record = buildSavedModelRecord({
+      model: params.modelToSave,
+      source: params.source,
+      name: params.name,
+      description: params.description,
+      existingId: existing?.id,
+      existingCreatedAt: existing?.createdAt,
+      ownerId: authUser?.uid,
+      syncedToCloud: false,
+    });
+
+    setSavedModels((prev) => upsertSavedModelInList(prev, record));
+    if (params.updateActiveCanvasModel) {
+      setModel((prev) => ({
+        ...prev,
+        name: record.name,
+        description: record.description,
+      }));
+      setActiveSavedId(record.id);
+      setCurrentModelSource(record.source);
+    }
+
+    if (authUser && authUser.emailVerified) {
+      const existsInCloud = cloudIdsRef.current.has(record.id);
+      await saveModelToCloud(authUser.uid, record, existsInCloud);
+      cloudIdsRef.current.add(record.id);
+      setSavedModels((prev) =>
+        upsertSavedModelInList(prev, { ...record, syncedToCloud: true })
+      );
+    }
+
+    triggerSaveNotice(existing ? '已更新模型' : '已保存到主题案例');
+  };
+
+  const handleConfirmSaveModal = async (opts: {
+    name: string;
+    description: string;
+    source: SavedModelSource;
+    overwriteId?: string;
+  }) => {
+    await persistSavedRecord({
+      ...opts,
+      modelToSave: model,
+      updateActiveCanvasModel: true,
+    });
+  };
+
+  const handleSaveFromAIBuilder = async (
+    aiModel: SimModel,
+    source: SavedModelSource
+  ) => {
+    await persistSavedRecord({
+      name: aiModel.name,
+      description: aiModel.description,
+      source,
+      modelToSave: aiModel,
+      updateActiveCanvasModel: false,
+    });
+  };
+
+  const handleRenameSavedModel = async (
+    id: string,
+    name: string,
+    description: string
+  ) => {
+    const nowIso = new Date().toISOString();
+    setSavedModels((prev) =>
+      prev.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              name,
+              description,
+              updatedAt: nowIso,
+              model: { ...item.model, name, description },
+            }
+          : item
+      )
+    );
+    if (activeSavedId === id) {
+      setModel((prev) => ({ ...prev, name, description }));
+    }
+    if (authUser && authUser.emailVerified && cloudIdsRef.current.has(id)) {
+      await renameCloudSavedModel(id, name, description);
+    }
+  };
+
+  const handleDeleteSavedModel = async (id: string) => {
+    setSavedModels((prev) => removeSavedModelFromList(prev, id));
+    if (activeSavedId === id) {
+      setActiveSavedId(null);
+    }
+    if (authUser && authUser.emailVerified && cloudIdsRef.current.has(id)) {
+      cloudIdsRef.current.delete(id);
+      await deleteCloudSavedModel(id);
+    }
+  };
+
+  const handleSignInGoogle = async () => {
+    setAuthError('');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError('Google 登录未完成，请检查弹窗权限后重试。');
+      }
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError('');
+    await signOut(auth);
+  };
+
+  const handleSyncLocalToCloud = async () => {
+    if (!authUser || !authUser.emailVerified) return;
+    setIsSyncingCloud(true);
+    setAuthError('');
+    try {
+      const pending = savedModels.filter(
+        (item) => !cloudIdsRef.current.has(item.id)
+      );
+      for (const item of pending) {
+        await saveModelToCloud(authUser.uid, item, false);
+        cloudIdsRef.current.add(item.id);
+      }
+      setSavedModels((prev) =>
+        prev.map((item) =>
+          cloudIdsRef.current.has(item.id)
+            ? { ...item, syncedToCloud: true, ownerId: authUser.uid }
+            : item
+        )
+      );
+    } catch {
+      setAuthError('部分模型同步云端失败，本地副本已完整保留。');
+    } finally {
+      setIsSyncingCloud(false);
+    }
   };
 
   const handleApplyOptimizedModel = (nextModel: SimModel) => {
@@ -649,6 +999,11 @@ export default function App() {
   );
 
   const validationIssues = useMemo(() => validateModel(model), [model]);
+
+  const activeSavedRecord = useMemo(
+    () => savedModels.find((item) => item.id === activeSavedId) ?? null,
+    [savedModels, activeSavedId]
+  );
 
   const progressPct =
     snapshot.horizon > 0
@@ -767,6 +1122,38 @@ export default function App() {
               <RotateCcw className="w-3.5 h-3.5" />
               <span>重置</span>
             </button>
+            <div className="w-px h-4 bg-slate-200 shrink-0 mx-0.5" />
+            <button
+              type="button"
+              onClick={() => setSaveModalOpen(true)}
+              title="保存当前模型到「主题案例 → 我保存的模型」"
+              className="h-7 px-2.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              <span>保存模型</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView('canvas');
+                setAiChatOpen((v) => !v);
+              }}
+              title="在画布内与 AI 对话并直接修改模型"
+              className={`h-7 px-2.5 text-xs font-medium rounded flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                aiChatOpen && activeView === 'canvas'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'text-slate-700 bg-white hover:bg-slate-100 border-slate-200'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+              <span>AI 对话改模</span>
+            </button>
+            {saveNotice && (
+              <span className="text-[11px] font-medium text-emerald-700 flex items-center gap-1 whitespace-nowrap">
+                <Check className="w-3 h-3" />
+                <span>{saveNotice}</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -843,6 +1230,8 @@ export default function App() {
                 nodes={model.nodes}
                 edges={model.edges}
                 resources={model.resources}
+                variables={model.variables ?? []}
+                pinnedCharts={model.pinnedCharts ?? []}
                 timeUnit={model.settings.timeUnit}
                 snapshot={snapshot}
                 selectedNodeId={selectedNodeId}
@@ -852,32 +1241,47 @@ export default function App() {
                 onMoveNode={handleMoveNode}
                 onConnect={handleConnect}
                 onDropNewNode={(type, x, y) => handleAddNode(type, x, y)}
+                onDropLiveChart={handleDropLiveChart}
+                onMovePinnedChart={handleMovePinnedChart}
+                onDeletePinnedChart={handleDeletePinnedChart}
               />
 
               <BottomTelemetryDrawer
                 snapshot={snapshot}
                 timeUnit={model.settings.timeUnit}
+                variables={model.variables ?? []}
+                resources={model.resources}
                 isOpen={drawerOpen}
                 onToggle={() => setDrawerOpen((v) => !v)}
+                onPinChartToCanvas={handlePinChartFromDrawer}
               />
             </div>
 
-            <PropertyInspector
-              selectedNode={selectedNode}
-              selectedEdge={selectedEdge}
-              allNodes={model.nodes}
-              resources={model.resources}
-              variables={model.variables ?? []}
-              settings={model.settings}
-              snapshot={snapshot}
-              validationIssues={validationIssues}
-              onUpdateNode={handleUpdateNode}
-              onDeleteNode={handleDeleteNode}
-              onDeleteEdge={handleDeleteEdge}
-              onUpdateSettings={handleUpdateSettings}
-              onUpdateVariables={handleUpdateVariables}
-              onSaveCustomTemplate={handleSaveCustomTemplate}
-            />
+            {aiChatOpen ? (
+              <CanvasAIChatDrawer
+                isOpen={aiChatOpen}
+                currentModel={model}
+                onClose={() => setAiChatOpen(false)}
+                onApplyModifiedModel={handleApplyAIChatModel}
+              />
+            ) : (
+              <PropertyInspector
+                selectedNode={selectedNode}
+                selectedEdge={selectedEdge}
+                allNodes={model.nodes}
+                resources={model.resources}
+                variables={model.variables ?? []}
+                settings={model.settings}
+                snapshot={snapshot}
+                validationIssues={validationIssues}
+                onUpdateNode={handleUpdateNode}
+                onDeleteNode={handleDeleteNode}
+                onDeleteEdge={handleDeleteEdge}
+                onUpdateSettings={handleUpdateSettings}
+                onUpdateVariables={handleUpdateVariables}
+                onSaveCustomTemplate={handleSaveCustomTemplate}
+              />
+            )}
           </>
         )}
 
@@ -912,16 +1316,43 @@ export default function App() {
         )}
 
         {activeView === 'presets' && (
-          <PresetsView currentModel={model} onLoadModel={handleLoadModel} />
+          <PresetsView
+            currentModel={model}
+            savedModels={savedModels}
+            activeSavedId={activeSavedId}
+            authUser={authUser}
+            authError={authError}
+            isSyncingCloud={isSyncingCloud}
+            onSignInGoogle={() => void handleSignInGoogle()}
+            onSignOut={() => void handleSignOut()}
+            onSyncLocalToCloud={() => void handleSyncLocalToCloud()}
+            onOpenSaveModal={() => setSaveModalOpen(true)}
+            onLoadModel={handleLoadModel}
+            onLoadSavedModel={handleLoadSavedModel}
+            onRenameSavedModel={handleRenameSavedModel}
+            onDeleteSavedModel={handleDeleteSavedModel}
+          />
         )}
 
         {activeView === 'ai-builder' && (
           <AIModelBuilderView
             currentModelName={model.name}
             onLoadModel={handleLoadModel}
+            onSaveModelToLibrary={handleSaveFromAIBuilder}
+            onOpenPresetsTab={() => setActiveView('presets')}
           />
         )}
       </main>
+
+      <SaveModelModal
+        isOpen={saveModalOpen}
+        model={model}
+        defaultSource={currentModelSource}
+        activeSavedRecord={activeSavedRecord}
+        isCloudSignedIn={Boolean(authUser?.emailVerified)}
+        onClose={() => setSaveModalOpen(false)}
+        onConfirmSave={handleConfirmSaveModal}
+      />
     </div>
   );
 }

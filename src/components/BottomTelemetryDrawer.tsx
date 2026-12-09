@@ -1,6 +1,25 @@
-import { useState } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  GripVertical,
+  Pin,
+  Plus,
+  X,
+} from 'lucide-react';
+import { validateSafeFormula } from '../sim/expr';
+import {
+  DEFAULT_LIVE_METRICS,
+  LIVE_METRIC_COLORS,
+  evaluateMetricAtPoint,
+  formatMetricReadout,
+  getBuiltinMetricOptions,
+  getMetricFormulaKnownVars,
+} from '../sim/liveMetrics';
 import type {
+  GlobalVariableDef,
+  LiveMetricSeries,
+  ResourceDef,
   SimSnapshot,
   TimeUnit,
   TraceEntry,
@@ -9,8 +28,11 @@ import type {
 interface BottomTelemetryDrawerProps {
   snapshot: SimSnapshot;
   timeUnit: TimeUnit;
+  variables?: GlobalVariableDef[];
+  resources?: ResourceDef[];
   isOpen: boolean;
   onToggle: () => void;
+  onPinChartToCanvas?: (metric: LiveMetricSeries) => void;
 }
 
 type TraceFilter =
@@ -25,7 +47,10 @@ type TraceFilter =
   | 'decide'
   | 'dispose';
 
-const CATEGORY_LABELS: Record<TraceEntry['category'], { label: string; color: string }> = {
+const CATEGORY_LABELS: Record<
+  TraceEntry['category'],
+  { label: string; color: string }
+> = {
   create: { label: '创建', color: 'text-emerald-700' },
   seize: { label: '占用', color: 'text-blue-700' },
   queue: { label: '排队', color: 'text-amber-700' },
@@ -45,13 +70,69 @@ const CATEGORY_LABELS: Record<TraceEntry['category'], { label: string; color: st
 export function BottomTelemetryDrawer({
   snapshot,
   timeUnit,
+  variables = [],
+  resources: resourceDefs = [],
   isOpen,
   onToggle,
+  onPinChartToCanvas,
 }: BottomTelemetryDrawerProps) {
   const [activeTab, setActiveTab] = useState<'charts' | 'trace'>('charts');
   const [traceFilter, setTraceFilter] = useState<TraceFilter>('all');
+  const [activeMetrics, setActiveMetrics] = useState<LiveMetricSeries[]>(
+    () => DEFAULT_LIVE_METRICS
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [customLabel, setCustomLabel] = useState('');
+  const [customFormula, setCustomFormula] = useState('');
 
   const resources = Object.values(snapshot.resourceStats);
+  const builtinOptions = useMemo(
+    () => getBuiltinMetricOptions(timeUnit),
+    [timeUnit]
+  );
+
+  const knownFormulaVars = useMemo(
+    () => getMetricFormulaKnownVars(variables),
+    [variables]
+  );
+
+  const customFormulaErr = useMemo(() => {
+    if (!customFormula.trim()) return null;
+    return validateSafeFormula(customFormula, knownFormulaVars);
+  }, [customFormula, knownFormulaVars]);
+
+  const toggleMetric = (metric: LiveMetricSeries) => {
+    setActiveMetrics((prev) => {
+      const exists = prev.some((m) => m.id === metric.id);
+      if (exists) {
+        return prev.length > 1 ? prev.filter((m) => m.id !== metric.id) : prev;
+      }
+      const nextColor =
+        metric.color ||
+        LIVE_METRIC_COLORS[prev.length % LIVE_METRIC_COLORS.length];
+      return [...prev.slice(-4), { ...metric, color: nextColor }];
+    });
+  };
+
+  const handleAddCustomFormulaMetric = () => {
+    const expr = customFormula.trim();
+    if (!expr || customFormulaErr) return;
+    const label = customLabel.trim() || expr.slice(0, 16);
+    const id = `formula:${Date.now()}`;
+    const color =
+      LIVE_METRIC_COLORS[activeMetrics.length % LIVE_METRIC_COLORS.length];
+    const created: LiveMetricSeries = {
+      id,
+      label,
+      source: 'formula',
+      key: expr,
+      color,
+    };
+    setActiveMetrics((prev) => [...prev.slice(-4), created]);
+    setCustomLabel('');
+    setCustomFormula('');
+    setPickerOpen(false);
+  };
 
   const filteredTrace = snapshot.trace.filter((entry) => {
     if (traceFilter === 'all') return true;
@@ -70,20 +151,33 @@ export function BottomTelemetryDrawer({
     return entry.category === traceFilter;
   });
 
-  // Build SVG polyline points for WIP and Queue over time
+  // Compute series paths (auto-normalized per series when magnitudes diverge > 4x)
   const points = snapshot.timeSeries;
-  const maxVal = Math.max(
-    4,
-    ...points.map((p) => Math.max(p.wip, p.totalQueue))
-  );
   const maxTime =
     snapshot.isComplete || snapshot.clock >= snapshot.horizon * 0.85
       ? Math.max(1, snapshot.horizon)
-      : Math.max(20, Math.ceil((snapshot.clock * 1.15) / 5) * 5);
+      : Math.max(1, Math.ceil((snapshot.clock * 1.15) / 5) * 5 || 20);
+
+  const seriesMeta = useMemo(() => {
+    const computed = activeMetrics.map((metric) => {
+      const vals = points.map((p) => evaluateMetricAtPoint(metric, p));
+      const minV = vals.length > 0 ? Math.min(0, ...vals) : 0;
+      const maxV = vals.length > 0 ? Math.max(1, ...vals) : 4;
+      const latest = vals.length > 0 ? vals[vals.length - 1] : 0;
+      return { metric, vals, minV, maxV, latest };
+    });
+
+    const maxes = computed.map((c) => Math.max(1e-6, c.maxV - c.minV));
+    const maxSpan = Math.max(4, ...maxes);
+    const minSpan = Math.min(...maxes);
+    const multiScale = computed.length > 1 && maxSpan / Math.max(1e-6, minSpan) > 4;
+
+    return { computed, maxSpan, multiScale };
+  }, [activeMetrics, points]);
 
   const chartW = 540;
   const chartH = 112;
-  const padL = 32;
+  const padL = 34;
   const padR = 10;
   const padT = 10;
   const padB = 20;
@@ -91,22 +185,30 @@ export function BottomTelemetryDrawer({
   const innerH = chartH - padT - padB;
 
   const toX = (t: number) => padL + (t / maxTime) * innerW;
-  const toY = (v: number) => padT + innerH - (v / maxVal) * innerH;
 
-  const wipPath = points
-    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${toX(p.time).toFixed(1)} ${toY(p.wip).toFixed(1)}`)
-    .join(' ');
-  const queuePath = points
-    .map(
-      (p, i) =>
-        `${i === 0 ? 'M' : 'L'} ${toX(p.time).toFixed(1)} ${toY(p.totalQueue).toFixed(1)}`
-    )
-    .join(' ');
+  const primarySeries = seriesMeta.computed[0];
+  const primaryMin = primarySeries ? primarySeries.minV : 0;
+  const primaryMax = seriesMeta.multiScale
+    ? primarySeries?.maxV ?? 4
+    : Math.max(4, ...seriesMeta.computed.map((c) => c.maxV));
+
+  const startChartDrag = (
+    e: React.DragEvent,
+    kind: 'chart' | 'metric',
+    metric: LiveMetricSeries
+  ) => {
+    e.stopPropagation();
+    e.dataTransfer.setData(
+      'application/flowsim-chart',
+      JSON.stringify({ kind, metric })
+    );
+    e.dataTransfer.effectAllowed = 'copy';
+  };
 
   return (
     <section
       aria-label="实时仿真监控台"
-      className="bg-white border-t border-slate-200 shrink-0 flex flex-col"
+      className="bg-white border-t border-slate-200 shrink-0 flex flex-col relative"
     >
       {/* Drawer Header Bar */}
       <div className="h-9 px-4 border-b border-slate-100 flex items-center justify-between gap-4 bg-slate-50/70">
@@ -126,7 +228,7 @@ export function BottomTelemetryDrawer({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              实时曲线与资源负载
+              实时曲线与自定义指标
             </button>
             <button
               type="button"
@@ -183,39 +285,251 @@ export function BottomTelemetryDrawer({
         </button>
       </div>
 
+      {/* Custom Metric Picker Popover */}
+      {isOpen && pickerOpen && (
+        <div className="absolute bottom-[178px] left-4 z-40 w-[390px] max-w-[calc(100vw-2rem)] bg-white border border-slate-200 rounded-lg shadow-xl p-3 space-y-3">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <span className="text-xs font-semibold text-slate-900">
+              添加实时曲线监控指标
+            </span>
+            <button
+              type="button"
+              onClick={() => setPickerOpen(false)}
+              className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-medium text-slate-500">系统核心指标</div>
+            <div className="flex flex-wrap gap-1.5">
+              {builtinOptions.map((opt) => {
+                const selected = activeMetrics.some((m) => m.id === opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => toggleMetric(opt)}
+                    className={`px-2 py-1 text-[11px] rounded border cursor-pointer transition-colors ${
+                      selected
+                        ? 'bg-blue-50 border-blue-400 text-blue-800 font-medium'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {variables.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-slate-500">
+                模型全局变量 (Variables)
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                {variables.map((v, idx) => {
+                  const id = `var:${v.name}`;
+                  const selected = activeMetrics.some((m) => m.id === id);
+                  const metricObj: LiveMetricSeries = {
+                    id,
+                    label: v.label || v.name,
+                    source: 'variable',
+                    key: v.name,
+                    color: LIVE_METRIC_COLORS[(idx + 2) % LIVE_METRIC_COLORS.length],
+                    unit: v.unit || undefined,
+                  };
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => toggleMetric(metricObj)}
+                      className={`px-2 py-1 text-[11px] rounded border cursor-pointer transition-colors font-mono ${
+                        selected
+                          ? 'bg-sky-50 border-sky-400 text-sky-800 font-medium'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {v.label || v.name} ({v.name})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {resourceDefs.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-slate-500">
+                单资源实时利用率 (%)
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-16 overflow-y-auto">
+                {resourceDefs.map((r) => {
+                  const id = `res:${r.id}`;
+                  const selected = activeMetrics.some((m) => m.id === id);
+                  const metricObj: LiveMetricSeries = {
+                    id,
+                    label: `${r.name}利用率`,
+                    source: 'resource',
+                    key: r.id,
+                    color: r.color,
+                    unit: '%',
+                  };
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => toggleMetric(metricObj)}
+                      className={`px-2 py-1 text-[11px] rounded border cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-emerald-50 border-emerald-400 text-emerald-800 font-medium'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {r.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="pt-2 border-t border-slate-100 space-y-1.5">
+            <div className="text-[11px] font-medium text-slate-600">
+              自定义公式指标 (如 <code className="font-mono">totalRevenue - totalPenalty</code>)
+            </div>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={customLabel}
+                onChange={(e) => setCustomLabel(e.target.value)}
+                placeholder="指标名称"
+                className="w-24 h-7 px-2 text-xs border border-slate-200 rounded"
+              />
+              <input
+                type="text"
+                value={customFormula}
+                onChange={(e) => setCustomFormula(e.target.value)}
+                placeholder="公式: wip + totalQueue"
+                className={`flex-1 h-7 px-2 text-xs font-mono border rounded ${
+                  customFormulaErr ? 'border-rose-400' : 'border-slate-200'
+                }`}
+              />
+              <button
+                type="button"
+                disabled={!customFormula.trim() || Boolean(customFormulaErr)}
+                onClick={handleAddCustomFormulaMetric}
+                className="h-7 px-2.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded cursor-pointer"
+              >
+                添加
+              </button>
+            </div>
+            {customFormulaErr && (
+              <p className="text-[10px] text-rose-600">{customFormulaErr}</p>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Drawer Content */}
       {isOpen && (
         <div className="h-[172px] overflow-hidden">
           {activeTab === 'charts' ? (
             <div className="h-full grid grid-cols-12 divide-x divide-slate-200">
-              {/* WIP & Queue Time-Series */}
-              <div className="col-span-7 px-4 py-2.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-800">
-                    在制实体 (WIP) 与排队总量曲线
-                  </span>
-                  <div className="flex items-center gap-4 text-[11px] text-slate-600">
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-3 h-0.5 bg-blue-600 inline-block" />
-                      系统 WIP
+              {/* Custom Multi-Metric Time-Series (Draggable to Canvas!) */}
+              <div
+                draggable
+                onDragStart={(e) =>
+                  startChartDrag(
+                    e,
+                    'chart',
+                    activeMetrics[0] ?? DEFAULT_LIVE_METRICS[0]
+                  )
+                }
+                title="可直接拖拽此监控曲线到画布空白处，或直接拖放到画布上的 Variable 变量模块上！"
+                className="col-span-7 px-4 py-2 flex flex-col justify-between group cursor-grab active:cursor-grabbing"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs min-w-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-semibold text-slate-800 whitespace-nowrap">
+                      实时曲线
                     </span>
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-3 h-0.5 bg-amber-500 inline-block" />
-                      排队总数
-                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPickerOpen((v) => !v);
+                      }}
+                      className="px-1.5 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-0.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>自定义指标</span>
+                    </button>
+                    {onPinChartToCanvas && activeMetrics[0] && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPinChartToCanvas(activeMetrics[0]);
+                        }}
+                        title="固定当前主指标监控图到画布（也可直接拖拽曲线到画布或 Variable 模块上）"
+                        className="px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded flex items-center gap-0.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Pin className="w-3 h-3" />
+                        <span>固定到画布</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Draggable Metric Legend Chips */}
+                  <div className="flex-1 min-w-0 flex items-center justify-end gap-1.5 overflow-x-auto py-0.5">
+                    {seriesMeta.computed.map(({ metric, latest }) => (
+                      <div
+                        key={metric.id}
+                        draggable
+                        onDragStart={(e) => startChartDrag(e, 'metric', metric)}
+                        title={`拖拽「${metric.label}」曲线到画布或 Variable 节点`}
+                        className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-700 whitespace-nowrap shrink-0 cursor-grab hover:border-blue-300"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-xs shrink-0"
+                          style={{ backgroundColor: metric.color }}
+                        />
+                        <span className="truncate max-w-[74px]">{metric.label}</span>
+                        <strong className="font-mono text-slate-900">
+                          {formatMetricReadout(latest, metric.unit)}
+                        </strong>
+                        {activeMetrics.length > 1 && (
+                          <button
+                            type="button"
+                            aria-label={`移除指标 ${metric.label}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleMetric(metric);
+                            }}
+                            className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 </div>
 
                 <svg
                   viewBox={`0 0 ${chartW} ${chartH}`}
-                  className="w-full h-[126px] overflow-visible"
+                  className="w-full h-[124px] overflow-visible"
                   role="img"
-                  aria-label="在制实体与排队数量时间序列曲线"
+                  aria-label="自定义实时指标时间序列曲线"
                 >
                   {/* Grid lines */}
                   {[0, 0.5, 1].map((frac) => {
                     const y = padT + innerH * (1 - frac);
-                    const val = Math.round(maxVal * frac);
+                    const val = primaryMin + (primaryMax - primaryMin) * frac;
                     return (
                       <g key={frac}>
                         <line
@@ -234,7 +548,11 @@ export function BottomTelemetryDrawer({
                           fill="#94A3B8"
                           className="font-mono"
                         >
-                          {val}
+                          {seriesMeta.multiScale
+                            ? `${Math.round(frac * 100)}%`
+                            : Math.abs(val) >= 100
+                            ? Math.round(val)
+                            : Number(val.toFixed(1))}
                         </text>
                       </g>
                     );
@@ -243,13 +561,18 @@ export function BottomTelemetryDrawer({
                   {/* X-axis labels */}
                   {[0, 0.5, 1].map((frac) => {
                     const x = padL + innerW * frac;
-                    const tVal = Math.round(maxTime * frac);
+                    const tVal =
+                      maxTime >= 10
+                        ? Math.round(maxTime * frac)
+                        : Number((maxTime * frac).toFixed(1));
                     return (
                       <text
                         key={frac}
                         x={x}
                         y={chartH - 4}
-                        textAnchor={frac === 0 ? 'start' : frac === 1 ? 'end' : 'middle'}
+                        textAnchor={
+                          frac === 0 ? 'start' : frac === 1 ? 'end' : 'middle'
+                        }
                         fontSize={9}
                         fill="#94A3B8"
                         className="font-mono"
@@ -259,27 +582,33 @@ export function BottomTelemetryDrawer({
                     );
                   })}
 
-                  {points.length > 1 && (
-                    <>
-                      <path
-                        d={wipPath}
-                        fill="none"
-                        stroke="#2563EB"
-                        strokeWidth={1.75}
-                      />
-                      <path
-                        d={queuePath}
-                        fill="none"
-                        stroke="#D97706"
-                        strokeWidth={1.5}
-                        strokeDasharray="4 2"
-                      />
-                    </>
-                  )}
+                  {points.length > 1 &&
+                    seriesMeta.computed.map(({ metric, vals, minV, maxV }, sIdx) => {
+                      const low = seriesMeta.multiScale ? minV : primaryMin;
+                      const high = seriesMeta.multiScale ? maxV : primaryMax;
+                      const span = Math.max(1e-6, high - low);
+                      const d = vals
+                        .map((v, i) => {
+                          const x = toX(points[i].time);
+                          const y = padT + innerH - ((v - low) / span) * innerH;
+                          return `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+                        })
+                        .join(' ');
+                      return (
+                        <path
+                          key={metric.id}
+                          d={d}
+                          fill="none"
+                          stroke={metric.color}
+                          strokeWidth={sIdx === 0 ? 1.85 : 1.5}
+                          strokeDasharray={sIdx % 2 === 1 ? '4 2' : undefined}
+                        />
+                      );
+                    })}
                 </svg>
               </div>
 
-              {/* Resource Utilization Bars */}
+              {/* Resource Utilization Bars (Each resource bar also draggable to canvas!) */}
               <div className="col-span-5 px-4 py-2.5 overflow-y-auto space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-800">
@@ -296,8 +625,22 @@ export function BottomTelemetryDrawer({
                   <div className="space-y-2.5">
                     {resources.map((res) => {
                       const pct = Math.min(100, res.utilization * 100);
+                      const resMetric: LiveMetricSeries = {
+                        id: `res:${res.resourceId}`,
+                        label: `${res.name}利用率`,
+                        source: 'resource',
+                        key: res.resourceId,
+                        color: res.color,
+                        unit: '%',
+                      };
                       return (
-                        <div key={res.resourceId} className="space-y-1">
+                        <div
+                          key={res.resourceId}
+                          draggable
+                          onDragStart={(e) => startChartDrag(e, 'metric', resMetric)}
+                          title="可拖拽此资源利用率曲线到画布监控"
+                          className="space-y-1 cursor-grab"
+                        >
                           <div className="flex items-center justify-between text-xs">
                             <span className="font-medium text-slate-800 truncate">
                               {res.name}

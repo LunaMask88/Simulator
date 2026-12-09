@@ -1,0 +1,88 @@
+{
+  "entities": {
+    "SavedModel": {
+      "title": "SavedModel",
+      "description": "A user-saved discrete event simulation model (manually constructed or AI-generated) stored in the user's library.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique document ID for the saved model.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this saved model.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the saved simulation model.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional summary or modeling notes.",
+          "maxLength": 600
+        },
+        "source": {
+          "type": "string",
+          "description": "How the model was originally created.",
+          "enum": ["manual", "ai"]
+        },
+        "nodeCount": {
+          "type": "integer",
+          "description": "Total number of simulation nodes in the model."
+        },
+        "edgeCount": {
+          "type": "integer",
+          "description": "Total number of edges in the model."
+        },
+        "resourceCount": {
+          "type": "integer",
+          "description": "Total number of defined resources in the model."
+        },
+        "model": {
+          "type": "object",
+          "description": "Full SimModel structure stored as native Firestore maps and lists."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the saved model was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the saved model was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "description",
+        "source",
+        "nodeCount",
+        "edgeCount",
+        "resourceCount",
+        "model",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/savedModels/{savedModelId}": {
+      "schema": {
+        "$ref": "#/entities/SavedModel"
+      },
+      "description": "User-saved simulation models displayed in the 主题案例 library."
+    }
+  }
+}

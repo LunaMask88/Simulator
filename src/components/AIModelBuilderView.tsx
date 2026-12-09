@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
 import {
   AlertCircle,
+  BookmarkPlus,
   CheckCircle2,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
   Loader2,
   Sparkles,
   Trash2,
@@ -11,11 +13,20 @@ import {
   Wand2,
 } from 'lucide-react';
 import { summarizeDataFileForAI } from '../sim/dataImport';
-import type { ModelValidationIssue, SimModel } from '../sim/types';
+import type {
+  ModelValidationIssue,
+  SavedModelSource,
+  SimModel,
+} from '../sim/types';
 
 interface AIModelBuilderViewProps {
   currentModelName: string;
-  onLoadModel: (model: SimModel) => void;
+  onLoadModel: (model: SimModel, source?: SavedModelSource) => void;
+  onSaveModelToLibrary: (
+    model: SimModel,
+    source: SavedModelSource
+  ) => Promise<void> | void;
+  onOpenPresetsTab: () => void;
 }
 
 const PROMPT_EXAMPLES: Array<{ title: string; prompt: string }> = [
@@ -58,12 +69,16 @@ interface GeneratedPreview {
 export function AIModelBuilderView({
   currentModelName,
   onLoadModel,
+  onSaveModelToLibrary,
+  onOpenPresetsTab,
 }: AIModelBuilderViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [prompt, setPrompt] = useState('');
   const [importedFile, setImportedFile] = useState<ImportedFileState | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [isSavingToLib, setIsSavingToLib] = useState(false);
+  const [savedModelId, setSavedModelId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<GeneratedPreview | null>(null);
 
@@ -108,6 +123,7 @@ export function AIModelBuilderView({
     setIsLoading(true);
     setError(null);
     setPreview(null);
+    setSavedModelId(null);
 
     try {
       const resp = await fetch('/api/generate-model', {
@@ -143,6 +159,21 @@ export function AIModelBuilderView({
       setError('无法连接生成服务，请确认服务正常运行后重试。');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleSaveGeneratedModel = async () => {
+    if (!preview || isSavingToLib) return;
+    setIsSavingToLib(true);
+    try {
+      await onSaveModelToLibrary(structuredClone(preview.model), 'ai');
+      setSavedModelId(preview.model.id);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : '保存到主题案例失败，请稍后重试。'
+      );
+    } finally {
+      setIsSavingToLib(false);
     }
   };
 
@@ -450,14 +481,47 @@ export function AIModelBuilderView({
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => onLoadModel(preview.model)}
-                    className="w-full h-9 px-4 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>载入画布并开始仿真</span>
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveGeneratedModel()}
+                      disabled={isSavingToLib}
+                      className="h-9 px-3 bg-white hover:bg-slate-50 border border-slate-200 text-slate-800 text-xs font-medium rounded-md flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      {isSavingToLib ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <BookmarkPlus className="w-3.5 h-3.5 text-blue-600" />
+                      )}
+                      <span>
+                        {savedModelId === preview.model.id
+                          ? '已保存至主题案例'
+                          : '保存到主题案例'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onLoadModel(preview.model, 'ai')}
+                      className="h-9 px-4 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-md flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>载入画布并开始仿真</span>
+                    </button>
+                  </div>
+
+                  {savedModelId === preview.model.id && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 bg-emerald-50 border border-emerald-200 rounded text-[11px] text-emerald-800">
+                      <span>已存入「主题案例 → 我保存的模型」，下次可直接打开。</span>
+                      <button
+                        type="button"
+                        onClick={onOpenPresetsTab}
+                        className="font-semibold text-emerald-700 hover:underline flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <FolderOpen className="w-3 h-3" />
+                        <span>查看模型库</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

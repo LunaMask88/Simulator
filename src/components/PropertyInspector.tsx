@@ -142,14 +142,20 @@ export function PropertyInspector({
                 <input
                   id="sim-horizon"
                   type="number"
-                  min={10}
+                  min={1}
                   max={100000}
-                  step={30}
+                  step={
+                    settings.timeUnit === 'day'
+                      ? 1
+                      : settings.timeUnit === 'hr'
+                      ? 2
+                      : 30
+                  }
                   value={settings.horizon}
                   onChange={(e) =>
                     onUpdateSettings({
                       ...settings,
-                      horizon: Math.max(10, Number(e.target.value) || 480),
+                      horizon: Math.max(1, Number(e.target.value) || 480),
                     })
                   }
                   className="flex-1 h-8 px-2.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
@@ -168,6 +174,7 @@ export function PropertyInspector({
                   <option value="sec">sec</option>
                   <option value="min">min</option>
                   <option value="hr">hr</option>
+                  <option value="day">day</option>
                 </select>
               </div>
             </div>
@@ -201,7 +208,38 @@ export function PropertyInspector({
 
           {/* Model Validation Issues */}
           <div className="pt-4 border-t border-slate-200 space-y-2">
-            <h3 className="text-xs font-semibold text-slate-800">模型校验</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-800">模型校验</h3>
+              {onUpdateVariables && (() => {
+                const missingNames = Array.from(
+                  new Set(
+                    validationIssues
+                      .map((iss) => iss.message.match(/未知变量:\s*"([A-Za-z_][A-Za-z0-9_]*)"/)?.[1])
+                      .filter((name): name is string => Boolean(name && !name.startsWith('attr.') && !name.startsWith('attr_')))
+                  )
+                ).filter((name) => !variables.some((v) => v.name === name));
+                if (missingNames.length === 0) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const additions: GlobalVariableDef[] = missingNames.map((name, idx) => ({
+                        id: `gv-${Date.now()}-${idx}`,
+                        name,
+                        label: name,
+                        initialValue: /price|cost|fee|rate|unit|budget|limit/i.test(name) ? 30 : 0,
+                        unit: '',
+                        kind: /price|cost|fee|rate|unit|budget|limit/i.test(name) ? 'parameter' : 'accumulator',
+                      }));
+                      onUpdateVariables([...variables, ...additions]);
+                    }}
+                    className="text-[11px] font-medium text-blue-600 hover:text-blue-800 cursor-pointer whitespace-nowrap"
+                  >
+                    + 一键注册未知变量 ({missingNames.length})
+                  </button>
+                );
+              })()}
+            </div>
             {validationIssues.length === 0 ? (
               <p className="text-xs text-emerald-700">
                 拓扑结构与资源绑定完整，可直接运行仿真。

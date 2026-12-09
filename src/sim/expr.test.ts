@@ -3,14 +3,18 @@ import { describe, it } from 'node:test';
 import { parseEmpiricalText, summarizeDataFileForAI } from './dataImport.ts';
 import { DiscreteEventEngine, validateModel } from './engine.ts';
 import { evaluateSafeFormula, extractReferencedIdentifiers, validateSafeFormula } from './expr.ts';
-import { normalizeGeneratedModel } from './modelLayout.ts';
+import { evaluateMetricAtPoint } from './liveMetrics.ts';
+import {
+  normalizeGeneratedModel,
+  normalizeModifiedModelPreservingLayout,
+} from './modelLayout.ts';
 import {
   buildDefaultOptimizationConfig,
   listAvailableVariables,
   runOptimizationSync,
 } from './optimizer.ts';
 import { SeededRandom } from './prng.ts';
-import type { SimModel } from './types.ts';
+import type { LiveMetricSeries, SimModel } from './types.ts';
 
 describe('Safe Formula Expression Evaluator (expr.ts)', () => {
   it('evaluates arithmetic, comparisons, dotted attributes, and allowlisted functions', () => {
@@ -451,5 +455,117 @@ describe('AI Generated Model Normalizer & Auto-Layout (modelLayout.ts)', () => {
     assert.equal(snap.nodeStats['d1'].trueCount, 3);
     assert.equal(snap.nodeStats['d1'].falseCount, 3);
   });
+
+  it('supports day timeUnit, records global variables in timeSeries, and evaluates custom live metric formulas', () => {
+    const model: SimModel = {
+      id: 'day-unit-test',
+      name: '七天仓储日度仿真',
+      description: '验证 day 时间单位与自定义实时曲线指标',
+      settings: { horizon: 7, timeUnit: 'day', seed: 77, maxEvents: 10000 },
+      resources: [
+        { id: 'r1', name: '分拣线', capacity: 1, costPerHour: 100, color: '#2563EB' },
+      ],
+      variables: [
+        { id: 'v1', name: 'totalRevenue', label: '累计营收', initialValue: 0, unit: '¥', kind: 'accumulator' },
+      ],
+      nodes: [
+        {
+          id: 'in1',
+          type: 'input',
+          name: '每日订单',
+          x: 50,
+          y: 100,
+          config: {
+            entityType: '订单',
+            entityColor: '#2563EB',
+            arrivalDist: { type: 'constant', value: 0.5 },
+            batchSize: 1,
+            maxArrivals: 14,
+            firstCreation: 0,
+            initialAttributes: [
+              { id: 'ia1', key: 'weight', valueType: 'number', value: 5 },
+            ],
+          },
+        },
+        {
+          id: 'c1',
+          type: 'custom',
+          name: '日营收核算',
+          x: 250,
+          y: 100,
+          config: {
+            functionName: 'calcRev',
+            description: '使用已声明属性 weight（裸名）累加营收',
+            delayExpression: '',
+            statements: [
+              {
+                id: 's1',
+                targetType: 'variable',
+                targetKey: 'totalRevenue',
+                expression: 'totalRevenue + weight * 10',
+              },
+            ],
+          },
+        },
+        {
+          id: 'p1',
+          type: 'process',
+          name: '分拣作业',
+          x: 450,
+          y: 100,
+          config: {
+            action: 'seize-delay-release',
+            resources: [{ resourceId: 'r1', quantity: 1 }],
+            queueDiscipline: 'fifo',
+            priorityAttribute: 'priority',
+            delaySource: 'distribution',
+            delayDist: { type: 'constant', value: 0.25 },
+            delayAttribute: '',
+          },
+        },
+        { id: 'out1', type: 'output', name: '完成出库', config: { recordStats: true }, x: 650, y: 100 },
+      ],
+      edges: [
+        { id: 'e1', sourceId: 'in1', sourcePort: 'out', targetId: 'c1' },
+        { id: 'e2', sourceId: 'c1', sourcePort: 'out', targetId: 'p1' },
+        { id: 'e3', sourceId: 'p1', sourcePort: 'out', targetId: 'out1' },
+      ],
+    };
+
+    const errs = validateModel(model).filter((i) => i.severity === 'error');
+    assert.equal(errs.length, 0, `Expected no errors for declared bare attr + day unit: ${JSON.stringify(errs)}`);
+
+    const snap = new DiscreteEventEngine(model).runToEnd();
+    assert.equal(snap.horizon, 7);
+    assert.equal(snap.disposedCount, 14);
+    assert.equal(snap.variables.totalRevenue, 14 * 50);
+    assert.ok(snap.timeSeries.length >= 10);
+
+    const lastPt = snap.timeSeries[snap.timeSeries.length - 1];
+    assert.equal(lastPt.variables?.totalRevenue, 700);
+
+    const formulaMetric: LiveMetricSeries = {
+      id: 'formula:net',
+      label: '营收加在制',
+      source: 'formula',
+      key: 'totalRevenue + wip * 10',
+      color: '#059669',
+    };
+    assert.equal(evaluateMetricAtPoint(formulaMetric, lastPt), 700);
+
+    // Position preservation test for AI chat edits
+    const modified = normalizeModifiedModelPreservingLayout(
+      {
+        ...model,
+        settings: { horizon: 10, seed: 77, timeUnit: 'day' },
+      },
+      model
+    );
+    assert.equal(modified.id, model.id);
+    assert.equal(modified.settings.timeUnit, 'day');
+    assert.equal(modified.nodes[0].x, 50);
+    assert.equal(modified.nodes[0].y, 100);
+  });
 });
+
 

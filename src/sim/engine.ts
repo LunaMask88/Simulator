@@ -124,24 +124,27 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
         message: `暂存模块「${node.name}」处于资源监控模式，但未选择有效资源。`,
       });
     }
-    const modelAttrVars: string[] = [];
+    const modelAttrVars: string[] = ['attr.priority', 'attr_priority', 'priority'];
     for (const mn of model.nodes) {
       if (mn.type === 'input') {
         for (const ia of mn.config.initialAttributes) {
-          if (ia.key.trim()) {
-            modelAttrVars.push(`attr.${ia.key.trim()}`, `attr_${ia.key.trim()}`);
+          const k = ia.key.trim();
+          if (k) {
+            modelAttrVars.push(`attr.${k}`, `attr_${k}`, k);
           }
         }
       } else if (mn.type === 'assign') {
         for (const r of mn.config.assignments) {
           if (r.target === 'attribute' && r.key.trim()) {
-            modelAttrVars.push(`attr.${r.key.trim()}`, `attr_${r.key.trim()}`);
+            const k = r.key.trim();
+            modelAttrVars.push(`attr.${k}`, `attr_${k}`, k);
           }
         }
       } else if (mn.type === 'custom') {
         for (const st of mn.config.statements) {
           if (st.targetType === 'attribute' && st.targetKey.trim()) {
-            modelAttrVars.push(`attr.${st.targetKey.trim()}`, `attr_${st.targetKey.trim()}`);
+            const k = st.targetKey.trim();
+            modelAttrVars.push(`attr.${k}`, `attr_${k}`, k);
           }
         }
       }
@@ -346,7 +349,7 @@ export function validateModel(model: SimModel): ModelValidationIssue[] {
         if (stmt.targetType === 'variable') {
           localVars.push(key);
         } else {
-          localVars.push(`attr.${key}`, `attr_${key}`);
+          localVars.push(`attr.${key}`, `attr_${key}`, key);
         }
       }
       if (node.config.delayExpression.trim()) {
@@ -490,7 +493,7 @@ export class DiscreteEventEngine {
           });
         }
       } else if (node.type === 'hold' && node.config.mode === 'clock-interval') {
-        const interval = Math.max(0.5, Number(node.config.interval) || 10);
+        const interval = Math.max(0.05, Number(node.config.interval) || 10);
         if (interval <= this.model.settings.horizon) {
           this.scheduleEvent({
             time: interval,
@@ -628,7 +631,7 @@ export class DiscreteEventEngine {
   }
 
   private recordTimeSeriesSample(force = false): void {
-    const sampleStep = Math.max(0.5, this.model.settings.horizon / 120);
+    const sampleStep = Math.max(0.05, this.model.settings.horizon / 120);
     if (!force && this.clock - this.lastSampledClock < sampleStep) return;
 
     let totalQueue = 0;
@@ -641,7 +644,10 @@ export class DiscreteEventEngine {
 
     let utilSum = 0;
     let resCount = 0;
-    for (const r of this.resourceStats.values()) {
+    const resourceUtils: Record<string, number> = {};
+    for (const [resId, r] of this.resourceStats.entries()) {
+      const utilPct = Number((r.utilization * 100).toFixed(2));
+      resourceUtils[resId] = utilPct;
       utilSum += r.utilization;
       resCount++;
     }
@@ -652,6 +658,14 @@ export class DiscreteEventEngine {
       completed: this.disposedCount,
       totalQueue,
       avgUtilization: resCount > 0 ? utilSum / resCount : 0,
+      throughput:
+        this.clock > 0 ? Number((this.disposedCount / this.clock).toFixed(4)) : 0,
+      avgCycleTime:
+        this.disposedCount > 0
+          ? Number((this.totalCycleTime / this.disposedCount).toFixed(3))
+          : 0,
+      variables: Object.fromEntries(this.globalVars.entries()),
+      resourceUtils,
     });
 
     if (this.timeSeries.length > MAX_TIMESERIES_POINTS) {
@@ -2112,7 +2126,7 @@ export class DiscreteEventEngine {
       entityType: entity.entityType,
       color: entity.color,
       startTime: this.clock,
-      duration: Math.max(0.35, Math.min(1.2, this.model.settings.horizon / 300)),
+      duration: Math.max(0.05, Math.min(1.2, this.model.settings.horizon / 300)),
     });
     if (this.recentTransits.length > MAX_TRANSITS) {
       this.recentTransits.shift();

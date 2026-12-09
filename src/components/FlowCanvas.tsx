@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowRightFromLine,
   Code2,
   Cog,
@@ -12,13 +13,21 @@ import {
   PauseOctagon,
   Sigma,
   SlidersHorizontal,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import {
+  evaluateMetricAtPoint,
+  formatMetricReadout,
+} from '../sim/liveMetrics';
 import { formatDistributionShort } from '../sim/prng';
 import type {
   EdgePort,
+  GlobalVariableDef,
+  LiveMetricSeries,
   NodeType,
+  PinnedCanvasChart,
   ResourceDef,
   SimEdge,
   SimNode,
@@ -34,6 +43,8 @@ interface FlowCanvasProps {
   nodes: SimNode[];
   edges: SimEdge[];
   resources: ResourceDef[];
+  variables?: GlobalVariableDef[];
+  pinnedCharts?: PinnedCanvasChart[];
   timeUnit: TimeUnit;
   snapshot: SimSnapshot;
   selectedNodeId: string | null;
@@ -43,6 +54,14 @@ interface FlowCanvasProps {
   onMoveNode: (nodeId: string, x: number, y: number) => void;
   onConnect: (sourceId: string, sourcePort: EdgePort, targetId: string) => void;
   onDropNewNode?: (type: NodeType, x: number, y: number) => void;
+  onDropLiveChart?: (payload: {
+    metric: LiveMetricSeries;
+    x: number;
+    y: number;
+    attachedNodeId?: string;
+  }) => void;
+  onMovePinnedChart?: (chartId: string, x: number, y: number) => void;
+  onDeletePinnedChart?: (chartId: string) => void;
 }
 
 const NODE_META: Record<
@@ -309,6 +328,8 @@ export function FlowCanvas({
   nodes,
   edges,
   resources,
+  variables = [],
+  pinnedCharts = [],
   timeUnit,
   snapshot,
   selectedNodeId,
@@ -318,6 +339,9 @@ export function FlowCanvas({
   onMoveNode,
   onConnect,
   onDropNewNode,
+  onDropLiveChart,
+  onMovePinnedChart,
+  onDeletePinnedChart,
 }: FlowCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState(0.84);
@@ -330,6 +354,16 @@ export function FlowCanvas({
     origX: number;
     origY: number;
   } | null>(null);
+
+  const [draggingChart, setDraggingChart] = useState<{
+    chartId: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const [dragOverNodeId, setDragOverNodeId] = useState<string | null>(null);
 
   const [panning, setPanning] = useState<{
     startClientX: number;
@@ -431,6 +465,15 @@ export function FlowCanvas({
       return;
     }
 
+    if (draggingChart && onMovePinnedChart) {
+      const dx = (e.clientX - draggingChart.startClientX) / zoom;
+      const dy = (e.clientY - draggingChart.startClientY) / zoom;
+      const snappedX = Math.round((draggingChart.origX + dx) / 10) * 10;
+      const snappedY = Math.round((draggingChart.origY + dy) / 10) * 10;
+      onMovePinnedChart(draggingChart.chartId, snappedX, snappedY);
+      return;
+    }
+
     if (panning) {
       setPan({
         x: panning.origPanX + (e.clientX - panning.startClientX),
@@ -449,6 +492,7 @@ export function FlowCanvas({
 
   const handlePointerUp = () => {
     setDraggingNode(null);
+    setDraggingChart(null);
     setPanning(null);
   };
 
@@ -460,8 +504,82 @@ export function FlowCanvas({
     }
   };
 
+  const findHitNodeAtWorld = (wx: number, wy: number): SimNode | undefined => {
+    return nodes.find(
+      (n) =>
+        wx >= n.x - 14 &&
+        wx <= n.x + NODE_WIDTH + 14 &&
+        wy >= n.y - 14 &&
+        wy <= n.y + NODE_HEIGHT + 14
+    );
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (e.dataTransfer.types.includes('application/flowsim-chart')) {
+      const world = clientToWorld(e.clientX, e.clientY);
+      const hit = findHitNodeAtWorld(world.x, world.y);
+      setDragOverNodeId(hit?.id ?? null);
+    }
+  };
+
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    setDragOverNodeId(null);
+
+    const chartRaw = e.dataTransfer.getData('application/flowsim-chart');
+    if (chartRaw && onDropLiveChart) {
+      try {
+        const parsed = JSON.parse(chartRaw) as {
+          kind?: 'chart' | 'metric';
+          metric?: LiveMetricSeries;
+        };
+        if (parsed?.metric) {
+          const world = clientToWorld(e.clientX, e.clientY);
+          const hit = findHitNodeAtWorld(world.x, world.y);
+          let resolvedMetric = parsed.metric;
+
+          if (hit) {
+            if (
+              parsed.kind === 'chart' &&
+              hit.type === 'variable' &&
+              hit.config.rules[0]?.variableName
+            ) {
+              const varName = hit.config.rules[0].variableName;
+              const vDef = variables.find((v) => v.name === varName);
+              resolvedMetric = {
+                id: `var:${varName}`,
+                label: vDef?.label ? `${vDef.label} (${varName})` : varName,
+                source: 'variable',
+                key: varName,
+                color: '#0284C7',
+                unit: vDef?.unit || undefined,
+              };
+            }
+            const existingAttached = pinnedCharts.filter(
+              (c) => c.attachedNodeId === hit.id
+            ).length;
+            onDropLiveChart({
+              metric: resolvedMetric,
+              x: hit.x,
+              y: hit.y + NODE_HEIGHT + 18 + existingAttached * 124,
+              attachedNodeId: hit.id,
+            });
+            return;
+          }
+
+          onDropLiveChart({
+            metric: resolvedMetric,
+            x: Math.round((world.x - 110) / 10) * 10,
+            y: Math.round((world.y - 56) / 10) * 10,
+          });
+          return;
+        }
+      } catch {
+        // ignore invalid chart drag payload
+      }
+    }
+
     const nodeType = e.dataTransfer.getData('application/flowsim-node') as NodeType;
     if (nodeType && onDropNewNode) {
       const world = clientToWorld(e.clientX, e.clientY);
@@ -638,7 +756,8 @@ export function FlowCanvas({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onWheel={handleWheel}
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={handleDragOver}
+      onDragLeave={() => setDragOverNodeId(null)}
       onDrop={handleDrop}
       className="relative flex-1 overflow-hidden canvas-grid select-none cursor-grab active:cursor-grabbing"
     >
@@ -892,12 +1011,30 @@ export function FlowCanvas({
               </g>
             );
           })}
+          {pinnedCharts.map((chart) => {
+            if (!chart.attachedNodeId) return null;
+            const host = nodeMap.get(chart.attachedNodeId);
+            if (!host) return null;
+            return (
+              <line
+                key={`chart-link-${chart.id}`}
+                x1={host.x + NODE_WIDTH / 2}
+                y1={host.y + NODE_HEIGHT}
+                x2={chart.x + 112}
+                y2={chart.y}
+                stroke={chart.metric.color || '#0284C7'}
+                strokeWidth={1.5}
+                strokeDasharray="3 3"
+              />
+            );
+          })}
         </svg>
 
         {/* Nodes HTML layer */}
         {nodes.map((node) => {
           const meta = NODE_META[node.type];
           const isSelected = selectedNodeId === node.id;
+          const isChartDropTarget = dragOverNodeId === node.id;
           const stats = snapshot.nodeStats[node.id];
           const queuedIds = stats?.queuedEntityIds ?? [];
           const inServiceIds = stats?.inServiceEntityIds ?? [];
@@ -926,7 +1063,9 @@ export function FlowCanvas({
                 });
               }}
               className={`pointer-events-auto absolute rounded-lg bg-white transition-shadow ${
-                isSelected
+                isChartDropTarget
+                  ? 'border-2 border-sky-500 ring-4 ring-sky-400/25 shadow-md z-20'
+                  : isSelected
                   ? 'border border-blue-600 ring-2 ring-blue-500/20 shadow-md z-20'
                   : 'border border-slate-200 hover:border-slate-300 shadow-xs z-10'
               }`}
@@ -1167,6 +1306,120 @@ export function FlowCanvas({
                   />
                 </>
               )}
+            </div>
+          );
+        })}
+
+        {/* Pinned Live Monitor Charts on Canvas */}
+        {pinnedCharts.map((chart) => {
+          const ts = snapshot.timeSeries;
+          const vals = ts.map((pt) => evaluateMetricAtPoint(chart.metric, pt));
+          const minV = vals.length > 0 ? Math.min(0, ...vals) : 0;
+          const maxV = vals.length > 0 ? Math.max(1, ...vals) : 1;
+          const span = Math.max(1e-6, maxV - minV);
+          const latestVal = vals.length > 0 ? vals[vals.length - 1] : 0;
+          const hostNode = chart.attachedNodeId
+            ? nodeMap.get(chart.attachedNodeId)
+            : undefined;
+          const maxT =
+            snapshot.isComplete || snapshot.clock >= snapshot.horizon * 0.85
+              ? Math.max(1, snapshot.horizon)
+              : Math.max(1, snapshot.clock, ts[ts.length - 1]?.time ?? 1);
+          const svgW = 200;
+          const svgH = 54;
+          const pathD =
+            ts.length > 1
+              ? ts
+                  .map((pt, idx) => {
+                    const px = 4 + (pt.time / maxT) * (svgW - 8);
+                    const py =
+                      svgH - 4 - ((vals[idx] - minV) / span) * (svgH - 10);
+                    return `${idx === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`;
+                  })
+                  .join(' ')
+              : '';
+
+          return (
+            <div
+              key={chart.id}
+              data-testid={`pinned-chart-${chart.id}`}
+              style={{ left: chart.x, top: chart.y, width: 224 }}
+              onPointerDown={(e) => {
+                if ((e.target as HTMLElement).closest('button')) return;
+                e.stopPropagation();
+                setDraggingChart({
+                  chartId: chart.id,
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  origX: chart.x,
+                  origY: chart.y,
+                });
+              }}
+              className="pointer-events-auto absolute rounded-lg bg-white/95 backdrop-blur-xs border border-slate-200 shadow-md z-20 cursor-grab active:cursor-grabbing"
+            >
+              <div className="px-2.5 py-1.5 border-b border-slate-100 bg-slate-50/90 rounded-t-[7px] flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Activity
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: chart.metric.color }}
+                  />
+                  <span className="text-[11px] font-semibold text-slate-800 truncate">
+                    {chart.title}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="text-[11px] font-mono font-bold text-slate-900">
+                    {formatMetricReadout(latestVal, chart.metric.unit)}
+                  </span>
+                  {onDeletePinnedChart && (
+                    <button
+                      type="button"
+                      aria-label={`移除画布监控图 ${chart.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeletePinnedChart(chart.id);
+                      }}
+                      className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="px-2.5 py-2 space-y-1">
+                {hostNode && (
+                  <div className="text-[10px] font-mono text-sky-700 truncate">
+                    关联模块: {hostNode.name}
+                  </div>
+                )}
+                <svg
+                  viewBox={`0 0 ${svgW} ${svgH}`}
+                  className="w-full h-[54px] bg-slate-50/60 rounded border border-slate-100"
+                >
+                  <line
+                    x1={4}
+                    y1={svgH / 2}
+                    x2={svgW - 4}
+                    y2={svgH / 2}
+                    stroke="#E2E8F0"
+                    strokeDasharray="3 3"
+                    strokeWidth={1}
+                  />
+                  {pathD && (
+                    <path
+                      d={pathD}
+                      fill="none"
+                      stroke={chart.metric.color || '#2563EB'}
+                      strokeWidth={1.75}
+                    />
+                  )}
+                </svg>
+                <div className="flex items-center justify-between text-[9px] font-mono text-slate-400">
+                  <span>min {formatMetricReadout(minV)}</span>
+                  <span>max {formatMetricReadout(maxV)}</span>
+                </div>
+              </div>
             </div>
           );
         })}

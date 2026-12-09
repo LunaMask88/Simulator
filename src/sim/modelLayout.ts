@@ -236,10 +236,10 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
     : {}) as Record<string, unknown>;
   const rawUnit = String(rawSettings.timeUnit ?? 'min');
   const timeUnit: TimeUnit =
-    rawUnit === 'sec' || rawUnit === 'hr' ? rawUnit : 'min';
+    rawUnit === 'sec' || rawUnit === 'hr' || rawUnit === 'day' ? rawUnit : 'min';
   const horizon = Math.max(
-    10,
-    Math.min(10000, Number(rawSettings.horizon ?? 480) || 480)
+    1,
+    Math.min(100000, Number(rawSettings.horizon ?? 480) || 480)
   );
   const seed = Math.max(1, Math.round(Number(rawSettings.seed ?? 2026) || 2026));
 
@@ -744,5 +744,42 @@ export function normalizeGeneratedModel(raw: unknown): SimModel {
       timeUnit,
       maxEvents: 60000,
     },
+  };
+}
+
+/**
+ * Normalizes a model modified by conversational AI while preserving existing
+ * model ID, pinned canvas charts, and coordinates of existing nodes.
+ */
+export function normalizeModifiedModelPreservingLayout(
+  raw: unknown,
+  previousModel: SimModel
+): SimModel {
+  const normalized = normalizeGeneratedModel(raw);
+  const prevNodeCoords = new Map(
+    previousModel.nodes.map((n) => [n.id, { x: n.x, y: n.y }])
+  );
+  const preservedCount = normalized.nodes.filter((n) =>
+    prevNodeCoords.has(n.id)
+  ).length;
+
+  const nodes =
+    preservedCount > 0
+      ? normalized.nodes.map((n) => {
+          const prev = prevNodeCoords.get(n.id);
+          return prev ? { ...n, x: prev.x, y: prev.y } : n;
+        })
+      : normalized.nodes;
+
+  const nextNodeIds = new Set(nodes.map((n) => n.id));
+  const preservedCharts = (previousModel.pinnedCharts ?? []).filter(
+    (c) => !c.attachedNodeId || nextNodeIds.has(c.attachedNodeId)
+  );
+
+  return {
+    ...normalized,
+    id: previousModel.id,
+    nodes,
+    ...(preservedCharts.length > 0 ? { pinnedCharts: preservedCharts } : {}),
   };
 }

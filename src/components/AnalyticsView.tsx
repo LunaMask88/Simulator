@@ -23,7 +23,9 @@ export function AnalyticsView({
   );
 
   const hoursElapsed =
-    unit === 'hr'
+    unit === 'day'
+      ? snapshot.clock * 24
+      : unit === 'hr'
       ? snapshot.clock
       : unit === 'min'
       ? snapshot.clock / 60

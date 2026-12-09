@@ -301,13 +301,31 @@ export interface ResourceDef {
   color: string;
 }
 
-export type TimeUnit = 'min' | 'sec' | 'hr';
+export type TimeUnit = 'min' | 'sec' | 'hr' | 'day';
 
 export interface SimSettings {
   horizon: number; // simulation stop time in TimeUnit
   seed: number;
   timeUnit: TimeUnit;
   maxEvents: number;
+}
+
+export interface LiveMetricSeries {
+  id: string;
+  label: string;
+  source: 'builtin' | 'variable' | 'resource' | 'formula';
+  key: string;
+  color: string;
+  unit?: string;
+}
+
+export interface PinnedCanvasChart {
+  id: string;
+  title: string;
+  metric: LiveMetricSeries;
+  x: number;
+  y: number;
+  attachedNodeId?: string;
 }
 
 export interface SimModel {
@@ -318,7 +336,25 @@ export interface SimModel {
   edges: SimEdge[];
   resources: ResourceDef[];
   variables?: GlobalVariableDef[];
+  pinnedCharts?: PinnedCanvasChart[];
   settings: SimSettings;
+}
+
+export type SavedModelSource = 'manual' | 'ai';
+
+export interface SavedModelRecord {
+  id: string;
+  name: string;
+  description: string;
+  source: SavedModelSource;
+  nodeCount: number;
+  edgeCount: number;
+  resourceCount: number;
+  model: SimModel;
+  createdAt: string;
+  updatedAt: string;
+  ownerId?: string;
+  syncedToCloud?: boolean;
 }
 
 export interface IndustryShowcase {
@@ -456,6 +492,10 @@ export interface TimeSeriesPoint {
   completed: number;
   totalQueue: number;
   avgUtilization: number;
+  throughput: number;
+  avgCycleTime: number;
+  variables?: Record<string, number>;
+  resourceUtils?: Record<string, number>;
 }
 
 export interface SimSnapshot {

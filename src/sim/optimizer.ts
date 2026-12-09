@@ -268,6 +268,7 @@ export function getMetricOrVarValue(
 // ============================================================
 
 function toHours(duration: number, unit: TimeUnit): number {
+  if (unit === 'day') return duration * 24;
   if (unit === 'hr') return duration;
   if (unit === 'sec') return duration / 3600;
   return duration / 60;

@@ -5,7 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { validateModel } from './src/sim/engine.ts';
-import { normalizeGeneratedModel } from './src/sim/modelLayout.ts';
+import {
+  normalizeGeneratedModel,
+  normalizeModifiedModelPreservingLayout,
+} from './src/sim/modelLayout.ts';
+import type { SimModel } from './src/sim/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,7 +21,7 @@ const SYSTEM_INSTRUCTION = `你是一位资深离散事件系统仿真专家（�
 {
   "name": "简短模型名称（中文，<=24字）",
   "description": "一句话说明建模逻辑与瓶颈观察点",
-  "settings": { "horizon": 480, "seed": 2026, "timeUnit": "min" },
+  "settings": { "horizon": 480, "seed": 2026, "timeUnit": "min" }, // timeUnit 支持 "sec" | "min" | "hr" | "day"
   "resources": [
     { "id": "res-1", "name": "资源中文名", "capacity": 2, "costPerHour": 80, "color": "#2563EB" }
   ],
@@ -221,6 +225,194 @@ async function createApp() {
       }
       res.status(500).json({
         error: '生成仿真模型失败，请调整描述或稍后重试。',
+      });
+    }
+  });
+
+  app.post('/api/chat-modify-model', async (req, res) => {
+    const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    const rawModel = req.body?.currentModel as SimModel | undefined;
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+
+    if (!rawPrompt || rawPrompt.length > 4000) {
+      res.status(400).json({ error: '请输入 1~4000 字的对话或修改指令。' });
+      return;
+    }
+    if (!rawModel || !Array.isArray(rawModel.nodes) || !Array.isArray(rawModel.edges)) {
+      res.status(400).json({ error: '缺少有效的当前画布模型数据。' });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: '当前环境未配置 GEMINI_API_KEY，请在 Settings > Secrets 中配置后再试。',
+      });
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const chatInstruction = `你是 FlowSim 画布内的离散事件仿真建模助手。用户正在画布建模视图中与你对话，希望询问模型问题或直接修改当前画布上的模型。
+
+当前模型使用与 FlowSim 完全一致的 JSON Schema（包括 timeUnit 支持 "sec" | "min" | "hr" | "day"；节点支持 input/process/assign/decide/batch/disbatch/hold/pickup/variable/custom/output）。
+请严格返回单个 JSON 对象（不要 markdown 代码块），结构如下：
+{
+  "reply": "简明扼要的中文回复，解释分析结论或你做了哪些修改",
+  "shouldModify": true | false,
+  "changeSummary": ["变更要点1", "变更要点2"],
+  "modifiedModel": { ...仅当 shouldModify 为 true 时提供完整 SimModel JSON... }
+}
+
+修改原则：
+1. 若用户只是提问、排查报错、分析瓶颈（没有要求改模型），设置 shouldModify: false，省略 modifiedModel，在 reply 给出精准诊断与建议。
+2. 若用户要求增删改节点、改参数、改时长单位（如改成 day）、添加变量/自定义函数/分流等，设置 shouldModify: true，在 modifiedModel 中输出完整可运行模型。
+3. 保留未被删除的现有节点 id、连线 id 和资源 id，以保持画布排版稳定；新增的节点请确保连线完整联通，且所有自定义公式中的全局变量都在 variables 中注册。
+4. 合法变量名仅使用英文字母与下划线，公式仅用 + - * / % ( ) 比较符逻辑符及 min/max/abs/round/clamp/if/sqrt/uniform/exponential/normal/triangular。`;
+
+      const compactModel = JSON.stringify({
+        name: rawModel.name,
+        description: rawModel.description,
+        settings: rawModel.settings,
+        resources: rawModel.resources,
+        variables: rawModel.variables ?? [],
+        nodes: rawModel.nodes.map((n) => ({
+          id: n.id,
+          type: n.type,
+          name: n.name,
+          config: n.config,
+        })),
+        edges: rawModel.edges,
+      });
+
+      const historyText = rawHistory
+        .slice(-6)
+        .map((h: { role?: string; text?: string }) =>
+          `${h.role === 'user' ? '用户' : 'AI助手'}: ${String(h.text ?? '').slice(0, 400)}`
+        )
+        .join('\n');
+
+      const promptBody = [
+        `当前画布模型 JSON：\n${compactModel}`,
+        historyText ? `近期对话记录：\n${historyText}` : '',
+        `用户最新指令：\n${rawPrompt}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const isTransientBusy = (err: unknown): boolean => {
+        const m = err instanceof Error ? err.message : String(err);
+        return (
+          m.includes('503') ||
+          m.includes('UNAVAILABLE') ||
+          m.includes('high demand') ||
+          m.includes('temporarily')
+        );
+      };
+
+      const callModel = (modelName: string) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: promptBody,
+          config: {
+            systemInstruction: chatInstruction,
+            responseMimeType: 'application/json',
+            ...(modelName.startsWith('gemini-4')
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+          },
+        });
+
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+      let response;
+      let lastErr: unknown;
+      for (let i = 0; i < candidateModels.length; i++) {
+        try {
+          response = await callModel(candidateModels[i]);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!isTransientBusy(err) || i === candidateModels.length - 1) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 700 * (i + 1)));
+        }
+      }
+      if (!response) throw lastErr;
+
+      const text = response.text;
+      if (!text || !text.trim()) {
+        res.status(502).json({ error: 'AI 助手返回为空，请重试。' });
+        return;
+      }
+
+      const parsed = extractJsonObject(text) as {
+        reply?: unknown;
+        shouldModify?: unknown;
+        changeSummary?: unknown;
+        modifiedModel?: unknown;
+      };
+
+      const reply =
+        typeof parsed.reply === 'string' && parsed.reply.trim()
+          ? parsed.reply.trim()
+          : '已处理您的请求。';
+      const shouldModify = Boolean(parsed.shouldModify && parsed.modifiedModel);
+      const changeSummary = Array.isArray(parsed.changeSummary)
+        ? parsed.changeSummary.map((s) => String(s)).filter(Boolean).slice(0, 8)
+        : [];
+
+      if (shouldModify && parsed.modifiedModel) {
+        const nextModel = normalizeModifiedModelPreservingLayout(
+          parsed.modifiedModel,
+          rawModel
+        );
+        const issues = validateModel(nextModel);
+        res.json({
+          reply,
+          shouldModify: true,
+          changeSummary,
+          model: nextModel,
+          issues,
+        });
+        return;
+      }
+
+      res.json({
+        reply,
+        shouldModify: false,
+        changeSummary,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+        res.status(403).json({
+          error: 'API 密钥无效或无权限，请在 Settings > Secrets 中检查密钥配置。',
+        });
+        return;
+      }
+      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          error: '当前调用配额已达上限，请稍后再试。',
+        });
+        return;
+      }
+      if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand')) {
+        res.status(503).json({
+          error: 'AI 助手服务当前繁忙，请稍候数秒后重试。',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'AI 对话修改失败，请换一种指令后重试。',
       });
     }
   });

@@ -1,0 +1,129 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidSimModelPayload(m) {
+      return m is map
+        && m.keys().hasAll(['id', 'name', 'description', 'nodes', 'edges', 'resources', 'settings'])
+        && m.keys().hasOnly(['id', 'name', 'description', 'nodes', 'edges', 'resources', 'variables', 'pinnedCharts', 'settings'])
+        && m.id is string && m.id.size() >= 1 && m.id.size() <= 128
+        && m.name is string && m.name.size() >= 1 && m.name.size() <= 120
+        && m.description is string && m.description.size() <= 600
+        && m.nodes is list && m.nodes.size() <= 200 && (m.nodes.size() == 0 || m.nodes[0] is map)
+        && m.edges is list && m.edges.size() <= 400 && (m.edges.size() == 0 || m.edges[0] is map)
+        && m.resources is list && m.resources.size() <= 100 && (m.resources.size() == 0 || m.resources[0] is map)
+        && (!('variables' in m) || (m.variables is list && m.variables.size() <= 100 && (m.variables.size() == 0 || m.variables[0] is map)))
+        && (!('pinnedCharts' in m) || (m.pinnedCharts is list && m.pinnedCharts.size() <= 30 && (m.pinnedCharts.size() == 0 || m.pinnedCharts[0] is map)))
+        && m.settings is map
+        && m.settings.keys().hasAll(['horizon', 'seed', 'timeUnit', 'maxEvents'])
+        && m.settings.keys().hasOnly(['horizon', 'seed', 'timeUnit', 'maxEvents'])
+        && m.settings.horizon is number && m.settings.horizon > 0
+        && m.settings.seed is number
+        && m.settings.timeUnit in ['min', 'sec', 'hr', 'day']
+        && m.settings.maxEvents is number && m.settings.maxEvents > 0;
+    }
+
+    function isValidSavedModel(data, docId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'name',
+          'description',
+          'source',
+          'nodeCount',
+          'edgeCount',
+          'resourceCount',
+          'model',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'description',
+          'source',
+          'nodeCount',
+          'edgeCount',
+          'resourceCount',
+          'model',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == docId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.source in ['manual', 'ai']
+        && data.nodeCount is int && data.nodeCount >= 0 && data.nodeCount <= 200
+        && data.edgeCount is int && data.edgeCount >= 0 && data.edgeCount <= 400
+        && data.resourceCount is int && data.resourceCount >= 0 && data.resourceCount <= 100
+        && isValidSimModelPayload(data.model)
+        && data.nodeCount == data.model.nodes.size()
+        && data.edgeCount == data.model.edges.size()
+        && data.resourceCount == data.model.resources.size()
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /savedModels/{savedModelId} {
+      allow get: if isSignedIn() && isValidId(savedModelId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(savedModelId)
+        && isValidSavedModel(incoming(), savedModelId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(savedModelId)
+        && existing().ownerId == request.auth.uid
+        && isValidSavedModel(incoming(), savedModelId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'description',
+            'source',
+            'nodeCount',
+            'edgeCount',
+            'resourceCount',
+            'model',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(savedModelId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
